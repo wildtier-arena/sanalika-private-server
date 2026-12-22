@@ -2105,6 +2105,13 @@ function dispatch(socket, state, frame, body) {
       if (process.env.SANALIKA_LOGIN_PUSH !== '0') {
         setTimeout(() => {
           if (socket.destroyed) return;
+          if (process.env.SANALIKA_LOGIN_PUSH_MODE === 'settings') {
+            // Push the SETTINGS themselves right after the login reply, before the client asks
+            // for anything: the client may expect its config on arrival, not as an answer.
+            log('   login push: SETTINGS after the login reply (c 0)');
+            sendRealEnterReply(socket, 1, state, Number(process.env.SANALIKA_LOGIN_PUSH_C || 0));
+            return;
+          }
           log('   login push: room record + burst after login reply');
           const req = requestName(body, state);
           sendRoomReply(socket, 1, req.sn || body.sn || 'Ea',
