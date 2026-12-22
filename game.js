@@ -1923,8 +1923,8 @@ function dispatch(socket, state, frame, body) {
         if (process.env.SANALIKA_REAL_REPEAT === '1') {
           setTimeout(() => {
             if (socket.destroyed) return;
-            log('   real enter reply: sending the settings a SECOND time');
-            sendRealEnterReply(socket, frame.action, state);
+            log('   real enter reply: sending the settings a SECOND time, next counter');
+            sendRealEnterReply(socket, frame.action, state, LAST_REQ_C + 1);
           }, Number(process.env.SANALIKA_REAL_REPEAT_DELAY || 2500));
         }
         if (process.env.SANALIKA_REAL_ROOMLIST === '1') {
