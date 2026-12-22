@@ -1935,7 +1935,7 @@ function dispatch(socket, state, frame, body) {
             sendRealEnterReply(socket, frame.action, state, LAST_REQ_C + 1);
           }, Number(process.env.SANALIKA_REAL_REPEAT_DELAY || 2500));
         }
-        if (process.env.SANALIKA_REAL_ROOMLIST === '1') {
+        if (process.env.SANALIKA_ROOMLIST_AFTER === '1') {
           // Muse's sequence: settings -> room list (controller 0 action 12) -> join.
           // The client may only fetch its data files once it has a room list to show.
           setTimeout(() => {

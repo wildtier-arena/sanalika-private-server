@@ -85,11 +85,12 @@ const server = http.createServer((req, res) => {
   }
   if (p === '/envdump') {
     // Non-secret diagnostic: which flags the game process actually runs with. Never includes keys.
-    const keys = ['SANALIKA_CANARY', 'SANALIKA_CANARY_HOST', 'SANALIKA_REAL_ROOMLIST', 'SANALIKA_LOGIN_PUSH',
-      'SANALIKA_REPLY_C_MODE', 'SANALIKA_ENTER_REPLY', 'SANALIKA_SETTINGS_ACTION', 'SANALIKA_REPLY_HOST_PATCH',
-      'SANALIKA_PUBLIC_HOST', 'SANALIKA_REAL_BURST', 'SANALIKA_REAL_ROOM_PUSH'];
     const out = {};
-    for (const k of keys) out[k] = process.env[k] === undefined ? '(unset)' : String(process.env[k]);
+    for (const k of Object.keys(process.env).sort()) {
+      if (!k.startsWith('SANALIKA_')) continue;
+      if (/KEY|TOKEN|SECRET|PASS/i.test(k)) { out[k] = '(hidden)'; continue; }
+      out[k] = String(process.env[k]);
+    }
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     return res.end(JSON.stringify(out));
   }
