@@ -1237,6 +1237,9 @@ function sendRoomReply(socket, action, sn, rid, state, reqDLen) {
 }
 
 function sendRealEnterReply(socket, action) {
+  // Which controller the settings reply rides on. 1 = the extension reply the client asked for;
+  // 0 = the system channel, the other shape a client can receive config on.
+  const CTRL = process.env.SANALIKA_REPLY_CONTROLLER === '0' ? 0 : 1;
   const payload = MIN_ENTER_REPLY || REAL_ENTER_REPLY;
   if (!payload) {
     log('   real enter reply file missing:', REAL_ENTER_REPLY_PATH);
@@ -1251,7 +1254,7 @@ function sendRealEnterReply(socket, action) {
     const body = flatEnvelopeBody(payload, 'cmd');
     log('   real enter reply FLAT: payload', payload.length, 'bytes directly under p, body',
       body.length, 'bytes, sha256', crypto.createHash('sha256').update(payload).digest('hex').slice(0, 16));
-    sendRawDeflated(socket, 1, action, body, 'enter reply (real payload FLAT under p, deflated)');
+    sendRawDeflated(socket, CTRL, action, body, 'enter reply (real payload FLAT under p, deflated)');
     return true;
   }
   if ((process.env.SANALIKA_ENTER_REPLY || '') === 'garbage' || (process.env.SANALIKA_ENTER_REPLY || '') === 'garbageascii') {
@@ -1264,9 +1267,9 @@ function sendRealEnterReply(socket, action) {
     const body = { p: { c, d, n: Buffer.alloc(12) }, c: 'cmd' };
     log('   GARBAGE enter reply: p.c', c, '| d', d.length, 'bytes', d.subarray(0, 12).toString('hex'));
     if (process.env.SANALIKA_ENTER_REPLY_DEFLATE === '1') {
-      sendDeflatedWhole(socket, 1, action, body, 'enter reply (GARBAGE d, deflated)');
+      sendDeflatedWhole(socket, CTRL, action, body, 'enter reply (GARBAGE d, deflated)');
     } else {
-      sendObject(socket, 1, action, body, 'enter reply (GARBAGE d)');
+      sendObject(socket, CTRL, action, body, 'enter reply (GARBAGE d)');
     }
     return true;
   }
@@ -1284,9 +1287,9 @@ function sendRealEnterReply(socket, action) {
     log('   real enter reply PLAIN: p.c', c, '| plaintext', payload.length,
       'bytes, sha256', crypto.createHash('sha256').update(payload).digest('hex').slice(0, 16));
     if (process.env.SANALIKA_ENTER_REPLY_DEFLATE === '1') {
-      sendDeflatedWhole(socket, 1, action, body, 'enter reply (real payload, PLAIN d, deflated)');
+      sendDeflatedWhole(socket, CTRL, action, body, 'enter reply (real payload, PLAIN d, deflated)');
     } else {
-      sendObject(socket, 1, action, body, 'enter reply (real payload, PLAIN d)');
+      sendObject(socket, CTRL, action, body, 'enter reply (real payload, PLAIN d)');
     }
     return true;
   }
@@ -1299,9 +1302,9 @@ function sendRealEnterReply(socket, action) {
     '| ciphertext', d.length, 'bytes', d.subarray(0, 16).toString('hex') + '...');
   const body = { p: { c: counter, d, n: nonce }, c: 'cmd' };
   if (process.env.SANALIKA_ENTER_REPLY_DEFLATE === '1') {
-    sendDeflatedWhole(socket, 1, action, body, 'enter reply (real payload, sealed, deflated)');
+    sendDeflatedWhole(socket, CTRL, action, body, 'enter reply (real payload, sealed, deflated)');
   } else {
-    sendObject(socket, 1, action, body, 'enter reply (real payload, sealed)');
+    sendObject(socket, CTRL, action, body, 'enter reply (real payload, sealed)');
   }
   return true;
 }
@@ -1843,6 +1846,13 @@ function dispatch(socket, state, frame, body) {
         }
       } else if (ENTER_REPLY_MODE === 'real' || ENTER_REPLY_MODE === 'realplain' || ENTER_REPLY_MODE === 'realflat' || ENTER_REPLY_MODE === 'garbage' || ENTER_REPLY_MODE === 'garbageascii') {
         sendRealEnterReply(socket, frame.action);
+        if (process.env.SANALIKA_REAL_REPEAT === '1') {
+          setTimeout(() => {
+            if (socket.destroyed) return;
+            log('   real enter reply: sending the settings a SECOND time');
+            sendRealEnterReply(socket, frame.action);
+          }, Number(process.env.SANALIKA_REAL_REPEAT_DELAY || 2500));
+        }
         if (process.env.SANALIKA_REAL_ROOMLIST === '1') {
           // Muse's sequence: settings -> room list (controller 0 action 12) -> join.
           // The client may only fetch its data files once it has a room list to show.
