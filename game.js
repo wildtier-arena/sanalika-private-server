@@ -1,4 +1,17 @@
 'use strict';
+
+// Deployment defaults: any key the environment does not set is taken from
+// defaults.json, so a fresh deploy on a host without a dashboard-configured
+// environment still runs the right build. Real environment variables always win.
+(function loadDefaults() {
+  try {
+    const p = require('path').join(__dirname, 'defaults.json');
+    if (!require('fs').existsSync(p)) return;
+    const d = JSON.parse(require('fs').readFileSync(p, 'utf8'));
+    for (const [k, v] of Object.entries(d)) if (process.env[k] === undefined) process.env[k] = String(v);
+  } catch (err) { /* a missing or broken defaults file is not fatal */ }
+})();
+
 /**
  * Sanalika game server, Node. Speaks the client's own wire format
  * (see compact.js and WIRE-FORMAT.md). Plain mode: no packet encryption,

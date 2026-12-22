@@ -1,4 +1,17 @@
 'use strict';
+
+// Deployment defaults: any key the environment does not set is taken from
+// defaults.json, so a fresh deploy on a host without a dashboard-configured
+// environment still runs the right build. Real environment variables always win.
+(function loadDefaults() {
+  try {
+    const p = require('path').join(__dirname, 'defaults.json');
+    if (!require('fs').existsSync(p)) return;
+    const d = JSON.parse(require('fs').readFileSync(p, 'utf8'));
+    for (const [k, v] of Object.entries(d)) if (process.env[k] === undefined) process.env[k] = String(v);
+  } catch (err) { /* a missing or broken defaults file is not fatal */ }
+})();
+
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -14,10 +27,11 @@ const GAME_PORT = parseInt(process.env.GAME_PORT || '9933', 10);
 const LOG = [];
 function log(msg) {
   const line = '[' + new Date().toISOString() + '] ' + msg;
-  LOG.push(line); if (LOG.length > 4000) LOG.shift();
+  LOG.push(line); if (LOG.length > 20000) LOG.shift();
   console.log(line);
 }
 const REQS = [];
+const CLIENTLOG = [];
 function logReq(p, s, ms) {
   REQS.push({ t: Date.now(), p, s, ms }); if (REQS.length > 500) REQS.shift();
 }
@@ -75,7 +89,13 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify({ count: REQS.length, all: REQS.slice(-n) }));
   }
   if (p === '/clientlog') {
-    let b = ''; req.on('data', c => b += c); req.on('end', () => { log('clientlog: ' + b.slice(0, 800)); res.writeHead(204); res.end(); });
+    let b = ''; req.on('data', c => b += c);
+    req.on('end', () => {
+      const d = (u.split('d=')[1] || '').split('&')[0];
+      let msg = d ? decodeURIComponent(d.replace(/\+/g, ' ')) : b;
+      CLIENTLOG.push(msg.slice(0, 300)); if (CLIENTLOG.length > 400) CLIENTLOG.shift();
+      res.writeHead(204); res.end();
+    });
     return;
   }
   serveStatic(req, res, u);
