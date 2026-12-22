@@ -1236,10 +1236,14 @@ function sendRoomReply(socket, action, sn, rid, state, reqDLen) {
   }
 }
 
-function sendRealEnterReply(socket, action, connState) {
+function sendRealEnterReply(socket, action, connState, cOverride) {
   // Which controller the settings reply rides on. 1 = the extension reply the client asked for;
   // 0 = the system channel, the other shape a client can receive config on.
   const CTRL = process.env.SANALIKA_REPLY_CONTROLLER === '0' ? 0 : 1;
+  // Muse's sequence: the settings may have to ride a different action than the request they answer.
+  if (process.env.SANALIKA_SETTINGS_ACTION !== undefined && process.env.SANALIKA_SETTINGS_ACTION !== '') {
+    action = Number(process.env.SANALIKA_SETTINGS_ACTION);
+  }
   let payload = MIN_ENTER_REPLY || REAL_ENTER_REPLY;
   // Field bisect: SANALIKA_REAL_FIELDS="a,b,c" rebuilds the payload with only those keys, so one
   // run tells us whether a field is required (the wasm cast/pointer error is the oracle).
@@ -1321,8 +1325,10 @@ function sendRealEnterReply(socket, action, connState) {
   // Which counter the reply carries. The client's own request carries p.c (0 in the capture),
   // and a reply keyed to the request may have to echo it. SANALIKA_REPLY_C_MODE picks:
   //   request   -> the request's own c        request+1 -> one past it        fixed -> a counter
-  const cMode = process.env.SANALIKA_REPLY_C_MODE || 'fixed';
-  const counter = cMode === 'request' ? LAST_REQ_C
+  const cMode = cOverride !== null && cOverride !== undefined ? 'override'
+    : (process.env.SANALIKA_REPLY_C_MODE || 'fixed');
+  const counter = cMode === 'override' ? cOverride
+    : cMode === 'request' ? LAST_REQ_C
     : cMode === 'request+1' ? LAST_REQ_C + 1
     : MSG_COUNTER++;
   if (cMode === 'fixed') MSG_COUNTER = counter + 1;
@@ -1892,6 +1898,19 @@ function dispatch(socket, state, frame, body) {
           log('   verbatim enter reply file missing:', f);
         }
       } else if (ENTER_REPLY_MODE === 'real' || ENTER_REPLY_MODE === 'realplain' || ENTER_REPLY_MODE === 'realflat' || ENTER_REPLY_MODE === 'garbage' || ENTER_REPLY_MODE === 'garbageascii') {
+        if (process.env.SANALIKA_ACK_FIRST === '1') {
+          // An empty ack on the request's own action and counter, then the settings on the next
+          // counter (and, when SANALIKA_SETTINGS_ACTION is set, on a different action).
+          try {
+            sendObject(socket, 1, frame.action, { c: LAST_REQ_C }, 'empty ack before the settings');
+            log('   ACK sent on action', frame.action, 'with c', LAST_REQ_C);
+          } catch (err) { log('   ack failed:', err.message); }
+          setTimeout(() => {
+            if (socket.destroyed) return;
+            sendRealEnterReply(socket, frame.action, state, LAST_REQ_C + 1);
+          }, Number(process.env.SANALIKA_ACK_GAP || 400));
+          return;
+        }
         const replyDelay = Number(process.env.SANALIKA_REAL_REPLY_DELAY || 0);
         if (replyDelay > 0) {
           // The real server does not answer the enter call instantly; a delay also rules out a
