@@ -1253,6 +1253,14 @@ function sendRealEnterReply(socket, action, connState, cOverride) {
     try {
       const o = new Reader(REAL_ENTER_REPLY).root();
       const tag = String(process.env.SANALIKA_CANARY);
+      // The captured payload is 50 bytes longer than the real one, and the hostname appears
+      // twice: 3127 - 2*(42 - 17) = 3077. So the real host is 17 characters. Use a 17-char host
+      // here so the payload length matches the capture byte for byte.
+      if (process.env.SANALIKA_CANARY_HOST) {
+        const h = String(process.env.SANALIKA_CANARY_HOST);
+        if (typeof o.GkD === 'string') o.GkD = h;
+        if (Array.isArray(o.OV) && typeof o.OV[0] === 'string') o.OV[0] = h;
+      }
       if (typeof o.NLp === 'string') o.NLp = 'data/canary-' + tag + '-ifile.2171';
       if (typeof o.Y6p === 'string') o.Y6p = 'data/canary-' + tag + '-vf.489';
       if (typeof o.YBE === 'string') o.YBE = 'locale/canary-' + tag + '-ar_AR.766';
