@@ -4,9 +4,22 @@
 <script>
 (function(){
   window.__wasmInst = null;
+  function findMem(o){
+    try {
+      if (!o || typeof o !== 'object') return null;
+      for (var k in o) {
+        var v = o[k];
+        if (v instanceof WebAssembly.Memory) return v;
+        if (v && typeof v === 'object') { var m = findMem(v); if (m) return m; }
+      }
+    } catch (e) {}
+    return null;
+  }
+  window.__wasmMem = null;
   function hook(fn){
     if (!fn) return fn;
     return function(){
+      try { var im = arguments[1] || (arguments[0] && arguments[0].imports); if (im) { var mm = findMem(im); if (mm) window.__wasmMem = mm; } } catch (e) {}
       var p = fn.apply(this, arguments);
       if (p && typeof p.then === 'function') {
         return p.then(function(r){ try { window.__wasmInst = (r && r.instance) || r; } catch(e){} return r; });
