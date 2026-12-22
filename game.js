@@ -1236,11 +1236,23 @@ function sendRoomReply(socket, action, sn, rid, state, reqDLen) {
   }
 }
 
-function sendRealEnterReply(socket, action) {
+function sendRealEnterReply(socket, action, connState) {
   // Which controller the settings reply rides on. 1 = the extension reply the client asked for;
   // 0 = the system channel, the other shape a client can receive config on.
   const CTRL = process.env.SANALIKA_REPLY_CONTROLLER === '0' ? 0 : 1;
-  const payload = MIN_ENTER_REPLY || REAL_ENTER_REPLY;
+  let payload = MIN_ENTER_REPLY || REAL_ENTER_REPLY;
+  // Field bisect: SANALIKA_REAL_FIELDS="a,b,c" rebuilds the payload with only those keys, so one
+  // run tells us whether a field is required (the wasm cast/pointer error is the oracle).
+  if (process.env.SANALIKA_REAL_FIELDS && REAL_ENTER_REPLY) {
+    try {
+      const keep = process.env.SANALIKA_REAL_FIELDS.split(',').map((x) => x.trim()).filter(Boolean);
+      const src = new Reader(REAL_ENTER_REPLY).root();
+      const out = {};
+      for (const k of keep) if (Object.prototype.hasOwnProperty.call(src, k)) out[k] = src[k];
+      payload = new Writer().root(out);
+      log('   field bisect: keeping', keep.join(','), '->', payload.length, 'bytes');
+    } catch (err) { log('   field bisect failed:', err.message); }
+  }
   if (!payload) {
     log('   real enter reply file missing:', REAL_ENTER_REPLY_PATH);
     return false;
@@ -1293,8 +1305,29 @@ function sendRealEnterReply(socket, action) {
     }
     return true;
   }
-  const counter = MSG_COUNTER++;
-  const nonce = crypto.randomBytes(12);
+  // Which counter the reply carries. The client's own request carries p.c (0 in the capture),
+  // and a reply keyed to the request may have to echo it. SANALIKA_REPLY_C_MODE picks:
+  //   request   -> the request's own c        request+1 -> one past it        fixed -> a counter
+  const cMode = process.env.SANALIKA_REPLY_C_MODE || 'fixed';
+  const counter = cMode === 'request' ? LAST_REQ_C
+    : cMode === 'request+1' ? LAST_REQ_C + 1
+    : MSG_COUNTER++;
+  if (cMode === 'fixed') MSG_COUNTER = counter + 1;
+  // The client builds the nonce for a sealed payload as sessionKey[0..7] + LE32(counter)
+  // (class_219). With the session key delivered in the login envelope we can use exactly
+  // that convention instead of a random nonce. SANALIKA_SEAL_NONCE=session turns it on.
+  const sk = (connState && connState.sessionKey) || (typeof state !== 'undefined' && state && state.sessionKey) || null;
+  // SANALIKA_S2C_KEY=session makes the session key itself the sealing key: the 8 bytes the
+  // client received in the login envelope, repeated to 32. That is the only secret the two
+  // sides share once the envelope is in play.
+  if (process.env.SANALIKA_S2C_KEY === 'session' && sk) {
+    const k = Buffer.alloc(32);
+    for (let i = 0; i < 32; i += sk.length) sk.copy(k, i, 0, Math.min(sk.length, 32 - i));
+    S2C_KEY = k;
+  }
+  const nonce = (process.env.SANALIKA_SEAL_NONCE === 'session' && sk)
+    ? outgoingNonce(sk, counter)
+    : crypto.randomBytes(12);
   const d = chacha20(S2C_KEY, nonce, counter, payload);
   log('   real enter reply: plaintext', payload.length, 'bytes, sha256',
     crypto.createHash('sha256').update(payload).digest('hex').slice(0, 16));
@@ -1746,6 +1779,7 @@ function dispatch(socket, state, frame, body) {
         sendStreetBurst(socket, frame.action);
         return;
       }
+      if (body && body.p && typeof body.p.c === 'number') LAST_REQ_C = body.p.c;
       if (ENTER_REPLY_MODE === 'eanew') {
         // This build's enter reply, built field by field to the decompiled spec.
         // One reply, nothing behind it: no burst, no room record.
@@ -1845,12 +1879,20 @@ function dispatch(socket, state, frame, body) {
           log('   verbatim enter reply file missing:', f);
         }
       } else if (ENTER_REPLY_MODE === 'real' || ENTER_REPLY_MODE === 'realplain' || ENTER_REPLY_MODE === 'realflat' || ENTER_REPLY_MODE === 'garbage' || ENTER_REPLY_MODE === 'garbageascii') {
-        sendRealEnterReply(socket, frame.action);
+        const replyDelay = Number(process.env.SANALIKA_REAL_REPLY_DELAY || 0);
+        if (replyDelay > 0) {
+          // The real server does not answer the enter call instantly; a delay also rules out a
+          // race where the client is not ready to handle the settings yet.
+          log('   real enter reply: delayed by', replyDelay, 'ms');
+          setTimeout(() => { if (!socket.destroyed) sendRealEnterReply(socket, frame.action, state); }, replyDelay);
+        } else {
+          sendRealEnterReply(socket, frame.action, state);
+        }
         if (process.env.SANALIKA_REAL_REPEAT === '1') {
           setTimeout(() => {
             if (socket.destroyed) return;
             log('   real enter reply: sending the settings a SECOND time');
-            sendRealEnterReply(socket, frame.action);
+            sendRealEnterReply(socket, frame.action, state);
           }, Number(process.env.SANALIKA_REAL_REPEAT_DELAY || 2500));
         }
         if (process.env.SANALIKA_REAL_ROOMLIST === '1') {
