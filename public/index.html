@@ -1,0 +1,1591 @@
+<!DOCTYPE html>
+<html lang="ar-EG" class="h-full">
+<head>
+<script>window.__SFS_DIRECT = true;</script>
+<script>
+(function(){
+  window.__wasmInst = null;
+  function hook(fn){
+    if (!fn) return fn;
+    return function(){
+      var p = fn.apply(this, arguments);
+      if (p && typeof p.then === 'function') {
+        return p.then(function(r){ try { window.__wasmInst = (r && r.instance) || r; } catch(e){} return r; });
+      }
+      return p;
+    };
+  }
+  if (window.WebAssembly) {
+    WebAssembly.instantiate = hook(WebAssembly.instantiate);
+    if (WebAssembly.instantiateStreaming) WebAssembly.instantiateStreaming = hook(WebAssembly.instantiateStreaming);
+  }
+  window.__hxlog = function(limit){
+    var inst = window.__wasmInst;
+    if (!inst || !inst.exports) return {err:'no instance'};
+    var mem = inst.exports.__hxwasm_transfer;
+    var base = (inst.exports.hxlog_base && inst.exports.hxlog_base.value) || 0;
+    if (!mem || !base) return {err:'no mem/base', base: base};
+    var dv = new DataView(mem.buffer);
+    var out = [];
+    for (var i = 0; i < (limit||4096); i++) {
+      var off = base + i*12;
+      var s = dv.getUint32(off, true), tag = dv.getUint32(off+4, true), val = dv.getUint32(off+8, true);
+      if (s === 0) break;
+      out.push([s, tag, val]);
+    }
+    return {base: base, n: out.length, recs: out};
+  };
+})();
+</script>
+<script>
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js', { scope: '/' }).then(function(reg){
+    console.log('[sw] registered');
+    if (!navigator.serviceWorker.controller) {
+      navigator.serviceWorker.addEventListener('controllerchange', function(){
+        if (!window.__swReloaded) { window.__swReloaded = true; console.log('[sw] reloading so every request is rewritten'); location.reload(); }
+      });
+    }
+  }).catch(function(e){ console.log('[sw] failed ' + e.message); });
+}
+</script>
+<script>
+(function(){
+  var RealWS = window.WebSocket;
+  function rewrite(u){
+    try {
+      // The root page points at their real server on purpose (Ziad's temporary
+      // instruction). With __SFS_FORCE_HOST set we send the client to that exact
+      // instance; otherwise the URL is left alone and the client picks.
+      if (window.__SFS_FORCE_HOST) {
+        return 'wss://' + window.__SFS_FORCE_HOST + ':8443/WebServices/websocket';
+      }
+      if (window.__SFS_DIRECT) return u;
+      var url = new URL(u, location.href);
+      if (/(^|\.)sanalika\.com$/i.test(url.hostname)) {
+        var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        return proto + '//' + location.host + '/WebServices/websocket';
+      }
+    } catch(e){}
+    return u;
+  }
+  function logRecv(ev){
+    try {
+      var d = ev && ev.data;
+      if (d && typeof d.size === 'number' && typeof d.arrayBuffer === 'function') {
+        console.log('[ws-recv] blob size=' + d.size);
+        d.slice(0, 8).arrayBuffer().then(function(ab){
+          var u = new Uint8Array(ab);
+          var hd = Array.prototype.map.call(u, function(b){ return ('0' + b.toString(16)).slice(-2); }).join(' ');
+          console.log('[ws-recv-head] size=' + d.size + ' head=' + hd);
+        }).catch(function(e){ console.log('[ws-recv] blob read err ' + e.message); });
+        return;
+      }
+      var len = d && (d.byteLength !== undefined ? d.byteLength : (d.length || 0));
+      var head = '';
+      if (d && d.byteLength !== undefined) {
+        var u2 = new Uint8Array(d).slice(0, 8);
+        head = Array.prototype.map.call(u2, function(b){ return ('0' + b.toString(16)).slice(-2); }).join(' ');
+      } else if (typeof d === 'string') { head = 'text:' + d.slice(0, 16); }
+      console.log('[ws-recv] len=' + len + ' head=' + head);
+    } catch(e) { console.log('[ws-recv] logerr ' + (e && e.message)); }
+  }
+  function guard(fn, ws){
+    return function(ev){
+      logRecv(ev);
+      try { return fn.call(ws, ev); }
+      catch(e){ console.log('[ws-handler-threw] ' + (e && e.message) + ' @ ' + (e && e.stack ? String(e.stack).split('\n')[1] : '')); }
+    };
+  }
+  function WSU(url, protocols){
+    var target = rewrite(url);
+    try { console.log('[ws-shim]', String(url), '->', target); } catch(e){}
+    var ws = protocols === undefined ? new RealWS(target) : new RealWS(target, protocols);
+    try {
+      var origAdd = ws.addEventListener.bind(ws);
+      ws.addEventListener = function(type, fn, opts){
+        if (type === 'message' && typeof fn === 'function') return origAdd(type, guard(fn, ws), opts);
+        return origAdd(type, fn, opts);
+      };
+      var userHandler = null;
+      var protoDesc = Object.getOwnPropertyDescriptor(RealWS.prototype, 'onmessage');
+      Object.defineProperty(ws, 'onmessage', {
+        configurable: true,
+        get: function(){ return userHandler; },
+        set: function(fn){
+          userHandler = fn;
+          if (protoDesc && protoDesc.set) protoDesc.set.call(ws, fn ? guard(fn, ws) : fn);
+        }
+      });
+    } catch(e) { console.log('[ws-shim] instrument failed ' + (e && e.message)); }
+    return ws;
+  }
+  // Counters so a message the client writes and the wire never sees is visible.
+  window.__wsStats = { called: 0, written: 0, queued: 0, failed: 0 };
+  // Log every frame the client sends, so a tap that produces no frame is
+  // distinguishable from one we simply did not see. The real send never throws
+  // out into the client: a message written to a socket that is not open is
+  // queued and flushed when it opens, because a client that is told nothing
+  // retries forever.
+  (function () {
+    var origSend = RealWS.prototype.send;
+    function flushQueue(ws) {
+      var q = ws.__sendQueue || [];
+      while (q.length && ws.readyState === 1) {
+        var item = q.shift();
+        try { origSend.call(ws, item); window.__wsStats.written++; }
+        catch (e) { window.__wsStats.failed++; console.log('[ws-send-failed] ' + (e && e.message)); }
+      }
+    }
+    window.__wsFlush = flushQueue;
+    RealWS.prototype.send = function (data) {
+      window.__wsStats.called++;
+      var rs = this.readyState;
+      try {
+        var b = data;
+        var len = 0, head = '';
+        if (b && b.byteLength !== undefined) {
+          var u = new Uint8Array(b).slice(0, 16);
+          len = b.byteLength;
+          head = Array.prototype.map.call(u, function (x) { return ('0' + x.toString(16)).slice(-2); }).join(' ');
+        } else if (typeof b === 'string') { len = b.length; head = 'text:' + b.slice(0, 16); }
+        if (len > 12) {
+          var msg = 'send len=' + len + ' state=' + rs + ' head=' + head;
+          console.log('[ws-send] ' + msg);
+          fetch('/clientlog?d=' + encodeURIComponent(msg), { keepalive: true }).catch(function () {});
+        }
+      } catch (e) {}
+      if (rs !== 1) {
+        this.__sendQueue = this.__sendQueue || [];
+        this.__sendQueue.push(data);
+        window.__wsStats.queued++;
+        return;
+      }
+      try { origSend.call(this, data); window.__wsStats.written++; }
+      catch (e) {
+        this.__sendQueue = this.__sendQueue || [];
+        this.__sendQueue.push(data);
+        window.__wsStats.queued++;
+        window.__wsStats.failed++;
+        console.log('[ws-send-failed] ' + (e && e.message));
+      }
+    };
+    var origAdd = RealWS.prototype.addEventListener;
+    RealWS.prototype.addEventListener = function (type, fn, opts) {
+      var self = this;
+      if (type === 'open' && typeof fn === 'function') {
+        return origAdd.call(this, type, function (ev) { flushQueue(self); return fn.call(self, ev); }, opts);
+      }
+      return origAdd.call(this, type, fn, opts);
+    };
+  })();
+  // Report the send counters from the server side, so a run can be reconciled
+  // without opening devtools: page called/written vs bridge vs game server.
+  setInterval(function () {
+    try {
+      var st = window.__wsStats || {};
+      var mm = (performance && performance.memory) ? performance.memory : {};
+      var msg = '[stats] called=' + st.called + ' written=' + st.written + ' queued=' + st.queued + ' failed=' + st.failed + ' heapUsed=' + (mm.usedJSHeapSize || 0) + ' heapTotal=' + (mm.totalJSHeapSize || 0);
+      fetch('/clientlog?d=' + encodeURIComponent(msg), { keepalive: true }).catch(function () {});
+    } catch (e) {}
+  }, 5000);
+  // Error beacon: without it a failed parse inside the client is invisible to us.
+  (function () {
+    function post(kind, text) {
+      try {
+        fetch('/clientlog?d=' + encodeURIComponent('[' + kind + '] ' + String(text).slice(0, 300)), { keepalive: true }).catch(function () {});
+      } catch (e) {}
+    }
+    window.addEventListener('error', function (e) {
+      post('error', (e && e.message ? e.message : 'error') + ' @ ' + (e && e.filename ? e.filename : '?') + ':' + (e && e.lineno ? e.lineno : '?'));
+    }, true);
+    window.addEventListener('unhandledrejection', function (e) {
+      var r = e && e.reason;
+      post('reject', r && r.message ? r.message : String(r));
+    });
+    // console.log / console.warn forwarding, capped so a chatty loop cannot flood us
+    window.__logPosted = 0;
+    ['log', 'warn'].forEach(function (lvl) {
+      var orig = console[lvl];
+      console[lvl] = function () {
+        try {
+          if (window.__logPosted < 250) {
+            window.__logPosted++;
+            post('console.' + lvl, Array.prototype.map.call(arguments, function (a) {
+              return (a && a.message) ? a.message : String(a);
+            }).join(' ').slice(0, 200));
+          }
+        } catch (e) {}
+        return orig.apply(console, arguments);
+      };
+    });
+    // Record every listener registration so we can see what the client asks the
+    // page to notify it about. Read back as window.__evtLog.
+    window.__evtLog = [];
+    var oa = window.addEventListener;
+    window.addEventListener = function (t, fn, o) {
+      try { if (window.__evtLog.length < 300) window.__evtLog.push(String(t)); } catch (e) {}
+      return oa.call(this, t, fn, o);
+    };
+    var oda = document.addEventListener;
+    document.addEventListener = function (t, fn, o) {
+      try { if (window.__evtLog.length < 300) window.__evtLog.push('doc:' + String(t)); } catch (e) {}
+      return oda.call(this, t, fn, o);
+    };
+    var ce = console.error;
+    console.error = function () {
+      post('console.error', Array.prototype.map.call(arguments, function (a) {
+        return (a && a.message) ? a.message : String(a);
+      }).join(' '));
+      return ce.apply(console, arguments);
+    };
+  })();
+
+  WSU.prototype = RealWS.prototype;
+  WSU.CONNECTING = 0; WSU.OPEN = 1; WSU.CLOSING = 2; WSU.CLOSED = 3;
+  window.WebSocket = WSU;
+})();
+</script>
+<script>
+(function(){
+  var HOST = location.host;
+  function fix(u){
+    try {
+      var s = String(u);
+      if (s.indexOf('sanalika.com') === -1 && s.indexOf('oyunstudyosu.com') === -1) return u;
+      return s.replace(/^https?:\/\/([A-Za-z0-9.-]*\.)?(sanalika|oyunstudyosu)\.com/i, location.protocol + '//' + HOST);
+    } catch (e) { return u; }
+  }
+  var of = window.fetch;
+  if (of) window.fetch = function(u, o){ return of.call(this, typeof u === 'string' ? fix(u) : u, o); };
+  var oo = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(m, u){ var a = Array.prototype.slice.call(arguments); a[1] = fix(u); return oo.apply(this, a); };
+  try {
+    var d = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+    if (d && d.set) Object.defineProperty(HTMLImageElement.prototype, 'src', { configurable: true, get: d.get, set: function(v){ d.set.call(this, fix(v)); } });
+  } catch (e) {}
+  var sa = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function(n, v){
+    var k = String(n).toLowerCase();
+    if (k === 'src' || k === 'href' || k === 'style' || k === 'data-src') v = fix(v);
+    return sa.call(this, n, v);
+  };
+  try {
+    ['backgroundImage', 'background', 'cssText'].forEach(function (prop) {
+      var d = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, prop);
+      if (d && d.set) Object.defineProperty(CSSStyleDeclaration.prototype, prop, { configurable: true, get: d.get, set: function (v) { d.set.call(this, fix(v)); } });
+    });
+    var sp = CSSStyleDeclaration.prototype.setProperty;
+    CSSStyleDeclaration.prototype.setProperty = function (n, v, pr) { return sp.call(this, n, fix(v), pr); };
+  } catch (e) {}
+  // Report the client's own resource timeline to our server, so a phone session
+  // can be read back without a debugger attached.
+  (function () {
+    var sent = 0;
+    function report() {
+      try {
+        var e = performance.getEntriesByType('resource');
+        if (e.length <= sent) return;
+        var fresh = e.slice(sent).map(function (r) {
+          return Math.round(r.duration) + 'ms ' + Math.round(r.transferSize || 0) + 'B ' + r.name;
+        });
+        sent = e.length;
+        for (var i = 0; i < fresh.length; i += 4) {
+          var chunk = fresh.slice(i, i + 4).join(' | ');
+          fetch('/clientlog?d=' + encodeURIComponent(chunk), { keepalive: true }).catch(function () {});
+        }
+      } catch (err) {}
+    }
+    setInterval(report, 6000);
+    setTimeout(report, 4000);
+  })();
+  // Warm the two backdrop images from our own origin so the client's request for
+  // them (which the service worker rewrites to us) hits the cache instantly.
+  setTimeout(function () {
+    ['/global/static/assets/mainBackGroundWinter.png?v=3',
+     '/global/static/assets/mainBackGroundWinter_hi.png?v=3'].forEach(function (u) {
+      try { fetch(u, { cache: 'force-cache' }).catch(function () {}); } catch (e) {}
+    });
+  }, 1200);
+  try { console.log('[net-shim] sanalika.com requests are rewritten to ' + HOST); } catch (e) {}
+})();
+</script>
+
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="aaTFYD0bnWE1iJ67hZlG7tv3uzHM4m0oOCVwT4I5">
+    <title>العب - سناليكا</title>
+    <meta name="description" content="لعب الألعاب ، والدردشة ، والاستمتاع الموسيقى ، وتنظيم الاحداث في عالم افتراضي مع أصدقائك.">
+<link rel="canonical" href="/eg/guest">
+<meta property="og:site_name" content="Sanalika">
+<meta property="og:type" content="website">
+<meta property="og:title" content="العب - سناليكا">
+<meta property="og:description" content="لعب الألعاب ، والدردشة ، والاستمتاع الموسيقى ، وتنظيم الاحداث في عالم افتراضي مع أصدقائك.">
+<meta property="og:url" content="/eg/guest">
+<meta property="og:image" content="/global/web/assets/img/content/landing/summer/main.jpg">
+<meta property="og:image:alt" content="شخصية أفاتار سناليكا">
+<meta property="og:locale" content="ar_AR">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="العب - سناليكا">
+<meta name="twitter:description" content="لعب الألعاب ، والدردشة ، والاستمتاع الموسيقى ، وتنظيم الاحداث في عالم افتراضي مع أصدقائك.">
+<meta name="twitter:image" content="/global/web/assets/img/content/landing/summer/main.jpg">
+<meta name="google-site-verification" content="4ODf9G8pibrdSpYKhJ1rwgSDDVUS3K3nUkknrXCh0Vc">
+<meta name="theme-color" content="#14263A">
+<link rel="icon" href="/favicon.ico" sizes="48x48">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+    
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="preconnect" href="">
+    <link rel="dns-prefetch" href="">
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+Bhaijaan+2:wght@500;600;700;800&family=Rubik:wght@400;500;600;700;800&display=swap">
+            <link rel="preload" as="style" href="/build/assets/app-S2Cx_Dx-.css" /><link rel="stylesheet" href="/build/assets/app-S2Cx_Dx-.css" />                
+        <script>
+            (function () {
+                var expires = new Date(Date.now() + 24 * 60 * 60 * 1000);
+                document.cookie = 'instance=eg;path=/;expires=' + expires.toUTCString();
+            })();
+        </script>
+        <style>[x-cloak] { display: none !important; }</style>
+    <script>
+        
+        
+        
+        
+        (function () {
+            var pending = null;
+            var ready = false;
+
+            function alpineBound(el, event) {
+                if (!el || !el.getAttributeNames) return false;
+                return el.getAttributeNames().some(function (n) {
+                    return n.indexOf('@' + event) === 0 || n.indexOf('x-on:' + event) === 0;
+                });
+            }
+
+            document.addEventListener('click', function (e) {
+                if (ready || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey) return;
+                var el = e.target && e.target.closest ? e.target.closest('a, button, [role="button"]') : null;
+                if (!el) return;
+
+                
+                if (el.tagName === 'A') {
+                    var href = el.getAttribute('href');
+                    if (href && href !== '#' && href.indexOf('javascript:') !== 0) return;
+                }
+
+                var form = el.closest('form');
+                var queuesSubmit = form && alpineBound(form, 'submit') && el.type === 'submit';
+                if (!alpineBound(el, 'click') && !queuesSubmit) return;
+
+                e.preventDefault(); 
+                pending = el; 
+
+                var box = document.getElementById('bootQueue');
+                if (box) {
+                    var label = el.getAttribute('data-boot-label') || el.getAttribute('aria-label') || el.textContent || '';
+                    box.querySelector('b').textContent = label.replace(/\s+/g, ' ').trim().slice(0, 48);
+                    box.classList.add('boot-q-on');
+                }
+            }, true);
+
+            document.addEventListener('alpine:initialized', function () {
+                ready = true;
+                var el = pending;
+                pending = null;
+                setTimeout(function () {
+                    var box = document.getElementById('bootQueue');
+                    if (box) box.classList.remove('boot-q-on');
+                    if (el && el.isConnected) el.click();
+                }, 80);
+            });
+        })();
+    </script>
+            <link rel="preconnect" href="https://challenges.cloudflare.com">
+    <style>
+        .turnstile-shell {
+            display: flex;
+            width: 100%;
+            flex-direction: column;
+            align-items: center;
+        }
+        .turnstile-status {
+            margin: 5px 0 0;
+            color: #64748b;
+            font: 600 12px/1.35 sans-serif;
+            text-align: center;
+        }
+        .turnstile-status-error { color: #ef4444; }
+    </style>
+    <script>
+        window.snlkTurnstileOptions = {
+            language: 'ar',
+            loadTimeoutMs: 45000,
+            verifyTimeoutMs: 60000,
+            messages: {
+                checking: 'جارٍ إجراء التحقق الأمني...',
+                interaction: 'يرجى إكمال التحقق الأمني.',
+                retrying: 'تتم إعادة محاولة التحقق الأمني...',
+                timeout: 'انتهت مهلة التحقق الأمني. حاول مرة أخرى.',
+                error: 'فشل التحقق الأمني. حاول مرة أخرى.',
+                loadError: 'تعذر تحميل التحقق الأمني. تحقق من اتصالك وحاول مرة أخرى.',
+                unsupported: 'لا يستطيع هذا المتصفح إكمال التحقق الأمني. يرجى استخدام متصفح محدث.',
+                connectionError: 'خطأ في الاتصال، حاول مرة أخرى من فضلك.',
+            },
+        };
+    </script>
+    
+    <link rel="modulepreload" as="script" href="/build/assets/app-iDXW-GVq.js" /><link rel="modulepreload" as="script" href="/build/assets/alpine-_N47BW7I.js" /><script type="module" src="/build/assets/app-iDXW-GVq.js"></script>        <script>
+        
+        
+        function snlkForm(action, opts = {}) {
+            return {
+                busy: false,
+                error: null,
+                async submit(event) {
+                    if (this.busy) return;
+
+                    const form = event.target.closest('form');
+                    this.busy = true;
+                    this.error = null;
+                    try {
+                        const response = await fetch(action, {
+                            method: 'POST',
+                            headers: {
+                                'X-CSRF-TOKEN': document.querySelector('meta[name="csrf-token"]').content,
+                                'X-Requested-With': 'XMLHttpRequest',
+                                'Accept': 'application/json',
+                            },
+                            body: new FormData(form),
+                        });
+                        const data = await response.json();
+                        if (data.status === 'success') {
+                            if (opts.onSuccess) {
+                                opts.onSuccess.call(this, data, form);
+                            } else {
+                                window.location = data.redirect || window.location.href;
+                            }
+                            return;
+                        }
+                        
+                        this.error = data.message
+                            || (data.errors && Object.values(data.errors)[0][0])
+                            || 'حدث خطأ ما، حاول مرة أخرى من فضلك.';
+                    } catch (e) {
+                        this.error = 'خطأ في الاتصال، حاول مرة أخرى من فضلك.';
+                    } finally {
+                        this.busy = false;
+                        if (window.snlkCaptcha) {
+                            window.snlkCaptcha.reset(form);
+                        }
+                    }
+                },
+            };
+        }
+
+        window.snlkPops = [];
+        function snlkPopReg(el) {
+            window.snlkPops = window.snlkPops.filter(p => p !== el && p.isConnected);
+            window.snlkPops.push(el);
+        }
+        function snlkPopVisible(el) {
+            if (!el.isConnected) return false;
+            return el.checkVisibility ? el.checkVisibility() : getComputedStyle(el).display !== 'none';
+        }
+        function snlkPopTop(el) {
+            const open = window.snlkPops.filter(snlkPopVisible);
+            return open[open.length - 1] === el;
+        }
+        function snlkAnyPop() {
+            return window.snlkPops.some(snlkPopVisible);
+        }
+
+        function snlkPopClose(el, done) {
+            const overlay = el.closest('.pop-fade') || el;
+            if (overlay.classList.contains('pop-closing')) return;
+            overlay.classList.add('pop-closing');
+            setTimeout(() => {
+                done();
+                
+                overlay.classList.remove('pop-closing');
+            }, 180);
+        }
+    </script>
+            <script async src="https://www.googletagmanager.com/gtag/js?id=G-RJ35CZCVNN"></script>
+        <script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-RJ35CZCVNN');</script>
+        <meta id="viewport" name="viewport"
+              content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
+        <meta name="apple-mobile-web-app-capable" content="yes">
+
+                    <link rel="preload" as="style" href="/build/assets/landing-new-PDxj7W6C.css" /><link rel="stylesheet" href="/build/assets/landing-new-PDxj7W6C.css" />
+
+<script>
+    window.openIframeModal = function (url) {
+        var path = '';
+
+        try {
+            path = new URL(String(url || ''), window.location.origin).pathname.toLowerCase();
+        } catch (error) {
+            path = String(url || '').toLowerCase();
+        }
+
+        var panel = path.includes('forgot-password')
+            ? 'forgot'
+            : (path.includes('login') ? 'login' : 'register');
+
+        window.dispatchEvent(new CustomEvent('open-auth', {
+            detail: { panel: panel }
+        }));
+
+        return true;
+    };
+
+    window.closeLastIframeModal = function () {
+        return true;
+    };
+</script>
+        
+        
+        <script>
+            window.lime = window.lime || {};
+            if (!window.lime.embed) window.lime.embed = function () { window.__limePendingEmbed = Array.prototype.slice.call(arguments); };
+
+            window.__limeLoader = {
+                last: 0,
+                done: false,
+                size: function () {
+                    var el = document.getElementById('limeLoader');
+                    if (!el || this.done) return;
+                    var host = document.getElementById('openfl-content');
+                    var w = (host && host.clientWidth) || window.innerWidth;
+                    var h = (host && host.clientHeight) || window.innerHeight;
+                    el.style.width = w + 'px';
+                    el.style.height = h + 'px';
+                },
+                revealAfter: Date.now() + 250,
+                revealed: false,
+                reveal: function () {
+                    if (this.done || this.revealed || Date.now() < this.revealAfter) return;
+                    var el = document.getElementById('limeLoader');
+                    if (!el) return;
+                    this.revealed = true;
+                    this.size();
+                    el.style.opacity = '1';
+                },
+                set: function (p) {
+                    var bar = document.getElementById('limeBar');
+                    if (!bar || this.done) return;
+                    this.reveal();
+                    this.size();
+                    p = Math.max(0, Math.min(100, p));
+                    if (p < this.last) return;
+                    this.last = p;
+                    bar.style.width = p + '%';
+                },
+                hide: function () {
+                    if (this.done) return;
+                    this.done = true;
+                    var el = document.getElementById('limeLoader');
+                    if (!el) return;
+                    el.style.opacity = '0';
+                    setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 600);
+                }
+            };
+            document.addEventListener('DOMContentLoaded', function () { window.__limeLoader.size(); window.__limeLoader.reveal(); });
+            window.addEventListener('resize', function () { window.__limeLoader.size(); });
+            (function () {
+                var t = setInterval(function () {
+                    var L = window.__limeLoader;
+                    if (L.done || L.revealed) { clearInterval(t); return; }
+                    L.reveal();
+                }, 100);
+            })();
+
+            (function () {
+                var IS_WASM = true;
+                var JS_MAX = IS_WASM ? 12 : 96;
+                var L = window.__limeLoader;
+
+                if (IS_WASM && window.fetch && window.ReadableStream) {
+                    var origFetch = window.fetch;
+                    window.fetch = function (input) {
+                        
+                        var url = typeof input === 'string' ? input : ((input && (input.url || input.href)) || '');
+                        var promise = origFetch.apply(this, arguments);
+                        var clientModule = /\/Sanalika\.wasm(?:[?#]|$)/.test(url)
+                            || (url.indexOf('classes.wasm') !== -1 && url.indexOf('deobfuscator') === -1 && url.indexOf('.teadbg') === -1);
+                        if (L.done || !clientModule) return promise;
+                        return promise.then(function (resp) {
+                            if (!resp.ok || !resp.body) return resp;
+                            var total = +(resp.headers.get('Content-Length') || 0);
+                            var reader = resp.body.getReader();
+                            var loaded = 0;
+                            var stream = new ReadableStream({
+                                pull: function (c) {
+                                    return reader.read().then(function (r) {
+                                        if (r.done) { L.set(88); c.close(); return; }
+                                        loaded += r.value.length;
+                                        L.set(12 + Math.min(1, total > 0 ? loaded / total : loaded / 22000000) * 73);
+                                        c.enqueue(r.value);
+                                    });
+                                },
+                                cancel: function (reason) { return reader.cancel(reason); }
+                            });
+                            return new Response(stream, { status: resp.status, statusText: resp.statusText, headers: resp.headers });
+                        });
+                    };
+                }
+
+                if (IS_WASM) {
+                    var watch = setInterval(function () {
+                        if (L.done) { clearInterval(watch); return; }
+                        if (window.__teavmRef) { clearInterval(watch); L.set(100); L.hide(); }
+                    }, 120);
+                }
+
+                var url = "/Sanalika.js";
+                fetch(url).then(function (resp) {
+                    if (!resp.ok) throw new Error('loader HTTP ' + resp.status);
+                    var total = +(resp.headers.get('Content-Length') || 0);
+                    if (!(resp.body && resp.body.getReader)) return resp.arrayBuffer();
+                    var reader = resp.body.getReader(), chunks = [], loaded = 0;
+                    function pump() {
+                        return reader.read().then(function (r) {
+                            if (r.done) {
+                                var out = new Uint8Array(loaded), off = 0;
+                                for (var i = 0; i < chunks.length; i++) { out.set(chunks[i], off); off += chunks[i].length; }
+                                return out.buffer;
+                            }
+                            chunks.push(r.value); loaded += r.value.length;
+                            L.set(Math.min(1, total > 0 ? loaded / total : 0.4) * JS_MAX);
+                            return pump();
+                        });
+                    }
+                    return pump();
+                }).then(function (buf) {
+                    L.set(JS_MAX);
+                    var blob = new Blob([buf], { type: 'text/javascript' });
+                    var sc = document.createElement('script');
+                    sc.src = URL.createObjectURL(blob);
+                    sc.onload = function () {
+                        URL.revokeObjectURL(sc.src);
+                        var pe = window.__limePendingEmbed;
+                        var started = pe && window.lime && window.lime.embed ? window.lime.embed.apply(null, pe) : null;
+                        
+                        if (started && typeof started.then === 'function') {
+                            started.then(function () { L.set(100); L.hide(); },
+                                function (e) { L.hide(); console.error('istemci hatası:', e); });
+                        }
+                        if (!IS_WASM) { L.set(100); L.hide(); }
+                    };
+                    sc.onerror = function () { L.hide(); };
+                    document.head.appendChild(sc);
+                }).catch(function (e) {
+                    L.hide();
+                    console.error('loader hatası:', e);
+                });
+            })();
+        </script>
+
+        <style>
+            #openfl-content, #content { background: #000000; width: 100%; height: 100%; }
+            #openfl-content canvas { display: block; background: transparent; }
+
+            #limeLoader { position: absolute; top: 0; left: 0; width: 100%; z-index: 100;
+                display: flex; flex-direction: column; align-items: center; justify-content: center;
+                background: radial-gradient(900px 600px at 50% 38%, #1c1710 0%, #100d08 55%, #080604 100%);
+                transition: opacity .4s ease; opacity: 0; }
+            #limeLoader img { width: 300px; max-width: 60vw; margin-bottom: 34px; }
+            #limeBarWrap { width: 300px; max-width: 64vw; height: 10px; background: rgba(255,255,255,.08);
+                border-radius: 6px; overflow: hidden; }
+            #limeBar { height: 100%; width: 0%; background: linear-gradient(90deg, #b98a2e, #e8c25a, #f4d97f);
+                border-radius: 6px; transition: width .3s ease; box-shadow: 0 0 12px rgba(232,194,90,.35); }
+
+            
+            @font-face {
+                font-family: 'Co Text Bold';
+                src: url('/assets/fonts/Co Text Bold.eot?#iefix') format('embedded-opentype'),
+                url('/assets/fonts/Co Text Bold.woff') format('woff'),
+                url('/assets/fonts/Co Text Bold.ttf') format('truetype'),
+                url('/assets/fonts/Co Text Bold.svg#Co%20Text%20Bold') format('svg');
+                font-weight: normal;
+                font-style: normal;
+            }
+            @font-face {
+                font-family: 'Co Text';
+                src: url('/assets/fonts/Co Text Regular.eot?#iefix') format('embedded-opentype'),
+                url('/assets/fonts/Co Text Regular.woff') format('woff'),
+                url('/assets/fonts/Co Text Regular.ttf') format('truetype'),
+                url('/assets/fonts/Co Text Regular.svg#Co%20Text') format('svg');
+                font-weight: normal;
+                font-style: normal;
+            }
+        </style>
+</head>
+<body class="h-full font-sans antialiased">
+    <div class="pl-page site-shell site-shell-app"
+     x-data="{ maintOpen: true, secOpen: true, passwordExpiryOpen: true, showMailVerify: false, showLeaveConfirm: false, showDesktopMode: false, showWasmGc: false, leaveTo: null, fsOpen: false, showFsPrompt: false, fsDontAsk: false,
+               toggleFs() { this.fsOpen = !this.fsOpen; localStorage.setItem('snlk-play-fs', this.fsOpen ? '1' : '0'); document.body.style.overflow = this.fsOpen ? 'hidden' : ''; const closed = !this.fsOpen; this.$nextTick(() => { if (closed) window.scrollTo(0, 0); window.dispatchEvent(new Event('resize')) }) },
+               fsAvailable() { return window.matchMedia('(max-width: 768px), (pointer: coarse)').matches },
+               enterFs() {
+                   if (this.fsOpen || this.showFsPrompt || !this.fsAvailable()) return;
+                   const pref = localStorage.getItem('snlk-play-fs-ask');
+                   if (pref === 'no') return;
+                   if (pref === 'yes') { this.toggleFs(); return; }
+                   this.showFsPrompt = true;
+               },
+               answerFs(accepted, el) {
+                   if (this.fsDontAsk) localStorage.setItem('snlk-play-fs-ask', accepted ? 'yes' : 'no');
+                   snlkPopClose(el, () => { this.showFsPrompt = false; if (accepted) this.toggleFs() });
+               },
+               
+               guardLeave(e) {
+                   if (e.metaKey || e.ctrlKey || e.shiftKey || e.button === 1) return;
+                   if (e.target.closest('button') || e.target.closest('.mv-overlay')) return;
+                   const a = e.target.closest('a[href]');
+                   if (!a || a.target === '_blank') return;
+                   const href = a.getAttribute('href');
+                   if (!href || href.startsWith('#') || href.startsWith('javascript')) return;
+                   e.preventDefault(); e.stopPropagation();
+                   this.leaveTo = a.href;
+                   this.showLeaveConfirm = true;
+               } }"
+     x-init="
+             
+             if (localStorage.getItem('snlk-play-fs') === '1' && fsAvailable()) toggleFs();
+             if (!/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1 && matchMedia('(pointer: coarse)').matches && matchMedia('(hover: none)').matches) showDesktopMode = true;
+             
+             if (true) { try { showWasmGc = !WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 95, 1, 120, 0])) } catch (e) { showWasmGc = true } }"
+     :class="{ 'pl-fs': fsOpen }"
+          
+     @keydown.escape.window="if (fsOpen && !snlkAnyPop()) toggleFs()"
+     @open-mail-verify.window="showMailVerify = true">
+    <link rel="preload" as="style" href="/build/assets/site-5KA5--TV.css" /><link rel="stylesheet" href="/build/assets/site-5KA5--TV.css" />    <link rel="preload" as="style" href="/build/assets/play-BO7eTjgS.css" /><link rel="stylesheet" href="/build/assets/play-BO7eTjgS.css" />
+     
+    <div x-data="{ showPayment: false, showSettings: false, settingsTab: null, paymentQuery: '' }"
+     x-effect="document.body.style.overflow = (showPayment || showSettings) ? 'hidden' : ''"
+     @open-settings.window="settingsTab = $event.detail?.tab ?? null; showSettings = true"
+     @open-payment.window="paymentQuery = $event.detail?.query ?? ''; showPayment = true">
+    <header class="gh">
+        
+        <div class="gh-top">
+            <div class="gh-container gh-top-inner">
+                <a href="/eg" class="gh-logo-link">
+                    <img src="/global/web/assets/img/global-logo.png" alt="Sanalika" class="gh-logo">
+                </a>
+                <a href="/instance-select" class="gh-region">
+                    <img src="/global/web/assets/img/content/icon/instance-egypt.png" alt="EG">
+                    <span>Egypt</span>
+                </a>
+
+                
+                <nav class="gh-links">
+                                            <div class="gh-nav-group">
+                            <a href="/eg/landing"
+                               class="gh-icon gh-logout-in"
+                               data-tip="تسجيل الخروج"
+                               aria-label="تسجيل الخروج">
+                                <i class="font-icon-login"></i>
+                            </a>
+                        </div>
+                                    </nav>
+            </div>
+        </div>
+
+    </header>
+
+    </div>
+
+    <input type="hidden" id="myvars" name="myvars" value="eyJzZXJ2ZXJOYW1lIjogImVneXB0IiwgInJlZmVycmVyIjogbnVsbCwgImNoYXRTZXJ2ZXIiOiAiIiwgImZpbGVTZXJ2ZXIiOiAic2FuYWxpa2Etc2FuZGJveC1wcm9kdWN0aW9uLnVwLnJhaWx3YXkuYXBwIiwgImZpcmV3YWxsIjogIkFDVElWRSIsICJ3ZWJTZXJ2ZXIiOiAic2FuYWxpa2Etc2FuZGJveC1wcm9kdWN0aW9uLnVwLnJhaWx3YXkuYXBwIiwgImF0IjogbnVsbCwgInBsYXRmb3JtIjogIndlYiIsICJmYlRva2VuIjogIiIsICJsb2NhdGlvbiI6ICIiLCAicHJvdG9jb2wiOiAiaHR0cHM6Ly8iLCAiYWQiOiAiZXlKelpYTnphVzl1VlZWSlJDSTZJQ0lpTENBaVpHVjJhV05sSWpvZ0lpSXNJQ0p3YkdGMFptOXliU0k2SUNKM1pXSWlMQ0FpYjNOZmRtVnljMmx2YmlJNklDSWlmUT09In0=">
+
+    <script>
+        
+        function snlkOpenShop(params) {
+            var q = [];
+            ['currency', 'booth', 'pid'].forEach(function (key) {
+                if (params[key] !== undefined && params[key] !== null && params[key] !== '' && params[key] !== 0) {
+                    q.push(key + '=' + encodeURIComponent(params[key]));
+                }
+            });
+            window.dispatchEvent(new CustomEvent('open-payment', { detail: { query: q.length ? '?' + q.join('&') : '' } }));
+        }
+
+        window.Sanalika = {
+            reload: function () {
+                location.reload();
+            },
+            openSanilPurchasePanel: function () {
+                snlkOpenShop({ currency: 'SANIL' });
+            },
+            openDiamondPurchasePanel: function () {
+                snlkOpenShop({ currency: 'DIAMOND' });
+            },
+            openProductPurchasePanel: function () {
+                snlkOpenShop({ currency: 'PRODUCT' });
+            },
+            openBoothPurchasePanel: function (booth, product) {
+                snlkOpenShop({ booth: booth, currency: product });
+            },
+            openCurrencyPurchasePanel: function (currency) {
+                snlkOpenShop({ currency: currency });
+            },
+            openIDPurchasePanel: function (pid, currency) {
+                snlkOpenShop({ pid: pid, currency: currency });
+            },
+            videoOpen: function (assetUrl, isClickable, skipSecond, clickUrl) {
+                
+            },
+            openEmailActivationPanel: function (source) {
+                window.dispatchEvent(new CustomEvent('open-mail-verify'));
+            },
+            openSecurityKeyPanel: function (source) {
+                window.dispatchEvent(new CustomEvent('open-settings', { detail: { tab: 'security' } }));
+            },
+            getHost: function () {
+                return window.location.host;
+            },
+            FBAppRequest: function (message, toIds) {
+                
+            },
+            FBLogin: function (scope) {
+                
+            },
+            FBShare: function (caption, desc, picture, href) {
+                
+            },
+            getPRM: function () {
+                return document.getElementById('myvars').value;
+            },
+            track: function (category, action, label, value) {
+                
+            }
+        };
+    </script>
+
+    <div class="pl-row">
+        
+        <div class="pl-alerts">
+            
+            
+            
+            
+            
+                    </div>
+        <div class="pl-stage" style="">
+            <div id="limeLoader">
+                <img src="/global/web/assets/img/global-logo.png" alt="" onerror="this.style.display='none'">
+                <div id="limeBarWrap"><div id="limeBar"></div></div>
+            </div>
+            <noscript>تعتمد هذه الصفحة بشكل كبير على JavaScript. فعّل JavaScript في متصفحك لعرضها.</noscript>
+
+            
+            <button type="button" class="pl-fs-btn" @click="toggleFs()"
+                    :aria-label="fsOpen ? 'الخروج من ملء الشاشة' : 'ملء الشاشة'">
+                <i :class="fsOpen ? 'font-icon-resize-shrink' : 'font-icon-resize-enlarge'"></i>
+            </button>
+
+            <script>
+                function getPath() {
+                    return "/";
+                }
+
+                function myVars() {
+                    return document.getElementById('myvars').attributes.getNamedItem("value").value;
+                }
+            </script>
+
+            <div id="openfl-content" @pointerdown.capture="enterFs()"></div>
+
+            <script type="text/javascript">
+                lime.embed("Sanalika", "openfl-content", 0, 0, {
+                    rootPath: getPath(),
+                    parameters: {}
+                });
+            </script>
+
+            <div id="image-content" style="position: absolute; top: -10000px;">
+                <img id="screenshot-object" src="" alt=""/>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        (function () {
+            var stage = document.querySelector('.pl-stage');
+            if (!stage) return;
+
+            var page = stage.closest ? stage.closest('.pl-page') : document.querySelector('.pl-page');
+            var notifyFrame = 0;
+
+            function viewportHeight() {
+                return window.visualViewport ? window.visualViewport.height : window.innerHeight;
+            }
+
+            function sizeStage(notifyClient) {
+                if (page && page.classList.contains('pl-fs')) {
+                    
+                    stage.style.removeProperty('--pl-stage-height');
+                } else {
+                    var availableHeight = Math.max(650, Math.floor(viewportHeight()));
+                    stage.style.setProperty('--pl-stage-height', availableHeight + 'px');
+                }
+
+                if (window.__limeLoader) window.__limeLoader.size();
+
+                if (notifyClient) {
+                    cancelAnimationFrame(notifyFrame);
+                    notifyFrame = requestAnimationFrame(function () {
+                        window.dispatchEvent(new Event('resize'));
+                    });
+                }
+            }
+
+            sizeStage(false);
+            window.addEventListener('resize', function () { sizeStage(false); });
+
+            if (window.visualViewport) {
+                window.visualViewport.addEventListener('resize', function () { sizeStage(true); });
+            }
+
+            window.addEventListener('load', function () { sizeStage(true); }, { once: true });
+        })();
+    </script>
+
+    
+    <p class="boot-q" id="bootQueue" role="status" aria-live="polite">
+    <span class="boot-q-ring" aria-hidden="true"></span>
+    <b></b>
+</p>
+<footer class="sanalika-footer">
+    <div class="footer-grid">
+        <div class="footer-col">
+            <h4>SANALIKA</h4>
+            <ul>
+                <li><a href="/eg/login">تسجيل الدخول</a></li>
+                <li><a href="/eg/content/what-is-new">ما الجديد؟</a></li>
+                <li><a href="/eg/content/latest-features">أحدث الميزات</a></li>
+                <li><a href="/eg/content/vip-features">ميزات VIP</a></li>
+                <li><a href="/eg/content/safety-features">ميزات الأمان</a></li>
+                <li><a href="/eg/content/faq">الأسئلة الشائعة</a></li>
+                            </ul>
+        </div>
+
+        <div class="footer-col">
+            <h4>المزيد</h4>
+            <ul>
+                <li><a href="/eg/content/info-for-parents">معلومات لأولياء الأمور</a></li>
+                <li><a href="/eg/content/guides-and-rules">الأدلة والقواعد</a></li>
+                                                
+                                    <li><a href="/eg/support/ticket">المساعدة والدعم</a></li>
+                            </ul>
+
+            <h4 class="mt-4">تصنيف اللعبة</h4>
+            <div class="badges">
+                <a href="https://pegi.info/search-pegi?q=sanalika" target="_blank" rel="noopener noreferrer">
+                    <img alt="PEGI" width="32" src="/global/web/assets/img/content/icon/pegi3.gif">
+                </a>
+
+                <div id="DMCA-badge">
+                    <div class="dm-1 dm-1-b" style="left: 0">
+                        <a href="https://www.dmca.com/" title="DMCA">DMCA</a>
+                    </div>
+                    <div class="dm-2 dm-2-b">
+                        <a href="https://www.dmca.com/Protection/Status.aspx?ID=36ec8059-2880-4334-8acb-58e8d70f4d3d&amp;refurl=https://sanalika.com/" title="DMCA">PROTECTED</a>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="footer-col">
+            <h4>تابعنا</h4>
+            <div class="footer-social">
+                <a href="https://www.facebook.com/sanalika" target="_blank" rel="noopener noreferrer" aria-label="Facebook">
+                    <i class="font-icon-social-facebook"></i>
+                </a>
+                <a href="https://www.instagram.com/sanalika/" target="_blank" rel="noopener noreferrer" aria-label="Instagram">
+                    <i class="font-icon-social-instagram"></i>
+                </a>
+                <a href="https://twitter.com/sanalika" target="_blank" rel="noopener noreferrer" aria-label="Twitter">
+                    <i class="font-icon-social-twitter"></i>
+                </a>
+                <a href="https://www.youtube.com/user/SanalikaTV" target="_blank" rel="noopener noreferrer" aria-label="YouTube">
+                    <i class="font-icon-social-youtube"></i>
+                </a>
+                <a href="https://www.tiktok.com/@sanalika" target="_blank" rel="noopener noreferrer" aria-label="TikTok">
+                    <i class="font-icon-social-tiktok"></i>
+                </a>
+            </div>
+
+            <h4 class="mt-4">حمّل الآن</h4>
+            <div class="footer-download">
+                <a href="/eg/download" class="download-link">
+                    <i class="font-icon-screen"></i>
+                    <span class="dl-text">
+                        <strong>Sanalika Desktop</strong>
+                    </span>
+                </a>
+
+                <a href="https://play.google.com/store/apps/details?id=air.com.oyunstudyosu.sanalika.mobile" target="_blank" rel="noopener noreferrer" class="store-badge">
+                    <img alt="احصل عليه من Google Play" src="https://play.google.com/intl/en_us/badges/static/images/badges/tr_badge_web_generic.png">
+                </a>
+
+                <a href="https://apps.apple.com/app/id1568079138" target="_blank" rel="noopener noreferrer" class="store-badge store-badge-apple">
+                    <img alt="حمّله من App Store" src="/global/web/assets/img/content/icon/download-app-store.svg">
+                </a>
+            </div>
+        </div>
+
+        <div class="footer-col">
+            <h4>الشركة</h4>
+            <ul>
+                <li><a href="http://www.oyunstudyosu.com" target="_blank" rel="noopener noreferrer">حول Oyun Stüdyosu</a></li>
+                <li><a href="/eg/content/awards">الجوائز</a></li>
+                <li><a href="/eg/content/social-responsibility-projects">مشاريع المسؤولية الاجتماعية</a></li>
+                <li><a href="/eg/content/advertising-projects">المشاريع الإعلانية</a></li>
+                <li><a href="/eg/content/advertising">الإعلانات</a></li>
+                <li><a href="/eg/content/terms-of-service">شروط الخدمة</a></li>
+                <li><a href="/eg/content/privacy-policy">سياسة الخصوصية</a></li>
+            </ul>
+        </div>
+    </div>
+
+    <div class="footer-bottom">
+        <p>© 2008 - 2026 <a href="https://www.sanalika.com">SANALIKA</a> / Created &amp; Developed by <a href="http://oyunstudyosu.com/" target="_blank" rel="noopener noreferrer">OYUN STUDYOSU</a>.</p>
+    </div>
+
+    
+    <link rel="stylesheet" href="https://images.dmca.com/badges/dmca.css?ID=36ec8059-2880-4334-8acb-58e8d70f4d3d">
+    <script src="https://images.dmca.com/Badges/DMCABadgeHelper.min.js" async></script>
+
+</footer>
+
+    
+            <div x-data="{ showLogin: false, showRegister: false, showForgot: false, showPassword: false }"
+     @open-auth.window="
+        showLogin = $event.detail.panel === 'login';
+        showRegister = $event.detail.panel === 'register';
+        showForgot = $event.detail.panel === 'forgot';
+     ">
+    <template x-if="showLogin">
+    <div class="ln-page login-modal-theme">
+        <div class="login-overlay pop-fade" x-init="snlkPopReg($el)" @click="snlkPopClose($el, () => showLogin = false)" @keydown.escape.window="snlkPopTop($el) && snlkPopClose($el, () => showLogin = false)">
+            <div class="login-modal pop-rise" @click.stop>
+                <button type="button" class="login-modal-close" @click="snlkPopClose($el, () => showLogin = false)">
+                    <i class="font-icon-cross"></i>
+                </button>
+
+                <div class="login-card">
+                    <div class="login-header">
+                        <h3>تسجيل الدخول</h3>
+                        <p>مرحبًا بك في عالم Sanalika!</p>
+                    </div>
+
+                    <form class="login-form"
+                                                        x-data="snlkForm('/eg/auth', { onSuccess() { window.location = '\/eg\/play' } })"
+                                                    @submit.prevent="submit">
+                        <div class="input-group">
+                            <span class="input-icon">
+                                <i class="font-icon-user"></i>
+                            </span>
+                            <input type="text" name="loginEmail" placeholder="البريد الإلكتروني" class="login-input has-icon" required>
+                        </div>
+
+                        <div class="input-group">
+                            <span class="input-icon">
+                                <i class="font-icon-lock"></i>
+                            </span>
+                            <input :type="showPassword ? 'text' : 'password'" name="loginPassword" placeholder="كلمة المرور" class="login-input has-icon" required>
+                            <button type="button" class="toggle-password" @click="showPassword = !showPassword">
+                                <i :class="showPassword ? 'font-icon-eye' : 'font-icon-lock'"></i>
+                            </button>
+                        </div>
+
+                        <input type="hidden" name="redirectUrl" value="">
+
+                        <template x-if="error"><div class="error-msg" x-text="error"></div></template>
+
+                        <div class="form-options">
+                            <label class="remember-me">
+                                <input type="checkbox" name="remember">
+                                <span>تذكرني</span>
+                            </label>
+                            <a href="/eg/forgot-password"
+                               class="forgot-password-link"
+                               @click.prevent="snlkPopClose($el, () => { showLogin = false; showForgot = true })">
+                                نسيت كلمة المرور
+                            </a>
+                        </div>
+
+                        <div class="turnstile-wrapper">
+    <div class="turnstile-shell">
+        <div data-snlk-turnstile
+             data-sitekey="0x4AAAAAAA7VlxFtkGUcn5LG"
+             data-theme="dark"
+             data-size="flexible"></div>
+        <p class="turnstile-status" data-turnstile-status aria-live="polite" hidden></p>
+    </div>
+</div>
+
+                        <button type="submit" :disabled="busy" class="play-btn">
+                            <i class="font-icon-play"></i>
+                            <span>العب</span>
+                        </button>
+
+                        <div class="login-divider" aria-hidden="true"><span>أو</span></div>
+
+                        <div class="login-social-inline">
+                            <a href="/eg/facebook-register" class="login-social-btn ln-social-fb" title="المتابعة باستخدام Facebook" aria-label="المتابعة باستخدام Facebook">
+                                <svg class="ln-social-ico" viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor" aria-hidden="true"><path d="M24 12.073C24 5.405 18.627 0 12 0S0 5.405 0 12.073C0 18.1 4.388 23.094 10.125 24v-8.437H7.078v-3.49h3.047v-2.66c0-3.026 1.792-4.697 4.533-4.697 1.313 0 2.686.236 2.686.236v2.971h-1.513c-1.491 0-1.956.93-1.956 1.886v2.264h3.328l-.532 3.49h-2.796V24C19.612 23.094 24 18.1 24 12.073z"/></svg>
+                            </a>
+                            <a href="/eg/google-register" class="login-social-btn ln-social-google" title="المتابعة باستخدام Google" aria-label="المتابعة باستخدام Google">
+                                <svg class="ln-social-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47a5.57 5.57 0 0 1-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/><path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96H1.29v3.09A11.99 11.99 0 0 0 12 24z"/><path fill="#FBBC05" d="M5.27 14.29A7.16 7.16 0 0 1 4.89 12c0-.8.14-1.57.38-2.29V6.62H1.29a11.99 11.99 0 0 0 0 10.76l3.98-3.09z"/><path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.69 1.29 6.62l3.98 3.09C6.22 6.86 8.87 4.75 12 4.75z"/></svg>
+                            </a>
+                            <a href="/eg/apple-register" class="login-social-btn ln-social-apple" title="المتابعة باستخدام Apple" aria-label="المتابعة باستخدام Apple">
+                                <svg class="ln-social-ico" viewBox="0 0 384 512" width="1em" height="1em" fill="currentColor" aria-hidden="true"><path d="M318.7 268.7c-.2-36.7 16.4-64.4 50-84.8-18.8-26.9-47.2-41.7-84.7-44.6-35.5-2.8-74.3 20.7-88.5 20.7-15 0-49.4-19.7-76.4-19.7C63.3 141.2 4 184.8 4 273.5q0 39.3 14.4 81.2c12.8 36.7 59 126.7 107.2 125.2 25.2-.6 43-17.9 75.8-17.9 31.8 0 48.3 17.9 76.4 17.9 48.6-.7 90.4-82.5 102.6-119.3-65.2-30.7-61.7-90-61.7-91.9zm-56.6-164.2c27.3-32.4 24.8-61.9 24-72.5-24.1 1.4-52 16.4-67.9 34.9-17.5 19.8-27.8 44.3-25.6 71.9 26.1 2 49.9-11.4 69.5-34.3z"/></svg>
+                            </a>
+                        </div>
+
+                        <div class="register-cta">
+                            <span class="register-text">أليس لديك حساب؟</span>
+                            <button type="button" class="register-btn" @click="snlkPopClose($el, () => { showLogin = false; showRegister = true })">
+                                سجّل الآن
+                            </button>
+                                                    </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+</template>
+    <template x-if="showRegister">
+    <div class="ln-page register-modal-theme">
+        <div class="register-overlay pop-fade" x-init="snlkPopReg($el)" @click="snlkPopClose($el, () => showRegister = false)" @keydown.escape.window="snlkPopTop($el) && snlkPopClose($el, () => showRegister = false)">
+            <div class="register-modal pop-rise" @click.stop>
+                <button class="register-modal-close" @click="snlkPopClose($el, () => showRegister = false)">
+                    <i class="font-icon-cross"></i>
+                </button>
+
+                
+                                <div class="register-modal-body">
+                    <div class="register-form-section">
+                        <h3>إنشاء حساب</h3>
+                                                <form class="register-form"
+                                                                x-data="snlkForm('/eg/quick-register', { onSuccess(data) { window.location = data.google ? data.redirect : '\/eg\/play' } })"
+                                                            @submit.prevent="submit">
+                        
+                        <input type="hidden" name="redirectUrl" value="">
+                                                <p class="reg-terms">التسجيل بالبريد الإلكتروني على هذا الخادم بالدعوة فقط. اطلب رابط دعوة من صديق يلعب، أو سجّل باستخدام Google أو Apple أو Facebook.</p>
+                                                <p class="reg-terms"><a href="/eg/invite/apply">ليست لديك دعوة؟ قدّم طلبًا</a></p>
+                                                <div class="reg-field">
+                            <label>رمز الدعوة أو الرابط</label>
+                            <input type="text" name="inviteCode" value="" placeholder="رمز الدعوة أو الرابط" class="reg-input" required autocomplete="off">
+                        </div>
+                        
+                        <div class="reg-field">
+                            <label>عنوان البريد الإلكتروني</label>
+                            <input type="email" name="joinNowEmail" placeholder="عنوان البريد الإلكتروني" class="reg-input" required>
+                        </div>
+
+                        <div class="reg-pass-group" x-data="{ showPassword: false }">
+                            <div class="reg-field">
+                                <label>كلمة المرور <span class="reg-hint">(يجب ألا تقل عن 8 أحرف)</span></label>
+                                <div class="reg-pass">
+                                    <input :type="showPassword ? 'text' : 'password'" name="joinNowPassword" placeholder="كلمة المرور" class="reg-input" minlength="8" required>
+                                    <button type="button" class="toggle-password" @click="showPassword = !showPassword" aria-label="إظهار/إخفاء كلمة المرور">
+                                        <i :class="showPassword ? 'font-icon-eye' : 'font-icon-lock'"></i>
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div class="reg-field">
+                                <label>تأكيد كلمة المرور</label>
+                                <div class="reg-pass">
+                                    <input :type="showPassword ? 'text' : 'password'" placeholder="أعد إدخال كلمة المرور" class="reg-input" minlength="8" required
+                                           @input="$el.setCustomValidity($el.value === $el.form.joinNowPassword.value ? '' : 'كلمتا المرور غير متطابقتين.')">
+                                    <button type="button" class="toggle-password" @click="showPassword = !showPassword" aria-label="إظهار/إخفاء كلمة المرور">
+                                        <i :class="showPassword ? 'font-icon-eye' : 'font-icon-lock'"></i>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="reg-field">
+                            <label>تاريخ الميلاد</label>
+                            <div class="reg-birthdate">
+                                <select name="joinNowBirthDay" class="reg-select" required>
+                                    <option value="">اليوم</option>
+                                                                            <option value="1">1</option>
+                                                                            <option value="2">2</option>
+                                                                            <option value="3">3</option>
+                                                                            <option value="4">4</option>
+                                                                            <option value="5">5</option>
+                                                                            <option value="6">6</option>
+                                                                            <option value="7">7</option>
+                                                                            <option value="8">8</option>
+                                                                            <option value="9">9</option>
+                                                                            <option value="10">10</option>
+                                                                            <option value="11">11</option>
+                                                                            <option value="12">12</option>
+                                                                            <option value="13">13</option>
+                                                                            <option value="14">14</option>
+                                                                            <option value="15">15</option>
+                                                                            <option value="16">16</option>
+                                                                            <option value="17">17</option>
+                                                                            <option value="18">18</option>
+                                                                            <option value="19">19</option>
+                                                                            <option value="20">20</option>
+                                                                            <option value="21">21</option>
+                                                                            <option value="22">22</option>
+                                                                            <option value="23">23</option>
+                                                                            <option value="24">24</option>
+                                                                            <option value="25">25</option>
+                                                                            <option value="26">26</option>
+                                                                            <option value="27">27</option>
+                                                                            <option value="28">28</option>
+                                                                            <option value="29">29</option>
+                                                                            <option value="30">30</option>
+                                                                            <option value="31">31</option>
+                                                                    </select>
+                                <select name="joinNowBirthMonth" class="reg-select" required>
+                                    <option value="">الشهر</option>
+                                                                            <option value="1">يناير</option>
+                                                                            <option value="2">فبراير</option>
+                                                                            <option value="3">مارس</option>
+                                                                            <option value="4">أبريل</option>
+                                                                            <option value="5">مايو</option>
+                                                                            <option value="6">يونيو</option>
+                                                                            <option value="7">يوليو</option>
+                                                                            <option value="8">أغسطس</option>
+                                                                            <option value="9">سبتمبر</option>
+                                                                            <option value="10">أكتوبر</option>
+                                                                            <option value="11">نوفمبر</option>
+                                                                            <option value="12">ديسمبر</option>
+                                                                    </select>
+                                <select name="joinNowBirthYear" class="reg-select" required>
+                                    <option value="">السنة</option>
+                                                                            <option value="2026">2026</option>
+                                                                            <option value="2025">2025</option>
+                                                                            <option value="2024">2024</option>
+                                                                            <option value="2023">2023</option>
+                                                                            <option value="2022">2022</option>
+                                                                            <option value="2021">2021</option>
+                                                                            <option value="2020">2020</option>
+                                                                            <option value="2019">2019</option>
+                                                                            <option value="2018">2018</option>
+                                                                            <option value="2017">2017</option>
+                                                                            <option value="2016">2016</option>
+                                                                            <option value="2015">2015</option>
+                                                                            <option value="2014">2014</option>
+                                                                            <option value="2013">2013</option>
+                                                                            <option value="2012">2012</option>
+                                                                            <option value="2011">2011</option>
+                                                                            <option value="2010">2010</option>
+                                                                            <option value="2009">2009</option>
+                                                                            <option value="2008">2008</option>
+                                                                            <option value="2007">2007</option>
+                                                                            <option value="2006">2006</option>
+                                                                            <option value="2005">2005</option>
+                                                                            <option value="2004">2004</option>
+                                                                            <option value="2003">2003</option>
+                                                                            <option value="2002">2002</option>
+                                                                            <option value="2001">2001</option>
+                                                                            <option value="2000">2000</option>
+                                                                            <option value="1999">1999</option>
+                                                                            <option value="1998">1998</option>
+                                                                            <option value="1997">1997</option>
+                                                                            <option value="1996">1996</option>
+                                                                            <option value="1995">1995</option>
+                                                                            <option value="1994">1994</option>
+                                                                            <option value="1993">1993</option>
+                                                                            <option value="1992">1992</option>
+                                                                            <option value="1991">1991</option>
+                                                                            <option value="1990">1990</option>
+                                                                            <option value="1989">1989</option>
+                                                                            <option value="1988">1988</option>
+                                                                            <option value="1987">1987</option>
+                                                                            <option value="1986">1986</option>
+                                                                            <option value="1985">1985</option>
+                                                                            <option value="1984">1984</option>
+                                                                            <option value="1983">1983</option>
+                                                                            <option value="1982">1982</option>
+                                                                            <option value="1981">1981</option>
+                                                                            <option value="1980">1980</option>
+                                                                            <option value="1979">1979</option>
+                                                                            <option value="1978">1978</option>
+                                                                            <option value="1977">1977</option>
+                                                                            <option value="1976">1976</option>
+                                                                            <option value="1975">1975</option>
+                                                                            <option value="1974">1974</option>
+                                                                            <option value="1973">1973</option>
+                                                                            <option value="1972">1972</option>
+                                                                            <option value="1971">1971</option>
+                                                                            <option value="1970">1970</option>
+                                                                            <option value="1969">1969</option>
+                                                                            <option value="1968">1968</option>
+                                                                            <option value="1967">1967</option>
+                                                                            <option value="1966">1966</option>
+                                                                            <option value="1965">1965</option>
+                                                                            <option value="1964">1964</option>
+                                                                            <option value="1963">1963</option>
+                                                                            <option value="1962">1962</option>
+                                                                            <option value="1961">1961</option>
+                                                                            <option value="1960">1960</option>
+                                                                            <option value="1959">1959</option>
+                                                                            <option value="1958">1958</option>
+                                                                            <option value="1957">1957</option>
+                                                                            <option value="1956">1956</option>
+                                                                            <option value="1955">1955</option>
+                                                                            <option value="1954">1954</option>
+                                                                            <option value="1953">1953</option>
+                                                                            <option value="1952">1952</option>
+                                                                            <option value="1951">1951</option>
+                                                                            <option value="1950">1950</option>
+                                                                            <option value="1949">1949</option>
+                                                                            <option value="1948">1948</option>
+                                                                            <option value="1947">1947</option>
+                                                                            <option value="1946">1946</option>
+                                                                            <option value="1945">1945</option>
+                                                                            <option value="1944">1944</option>
+                                                                            <option value="1943">1943</option>
+                                                                            <option value="1942">1942</option>
+                                                                            <option value="1941">1941</option>
+                                                                            <option value="1940">1940</option>
+                                                                            <option value="1939">1939</option>
+                                                                            <option value="1938">1938</option>
+                                                                            <option value="1937">1937</option>
+                                                                            <option value="1936">1936</option>
+                                                                            <option value="1935">1935</option>
+                                                                            <option value="1934">1934</option>
+                                                                            <option value="1933">1933</option>
+                                                                            <option value="1932">1932</option>
+                                                                            <option value="1931">1931</option>
+                                                                            <option value="1930">1930</option>
+                                                                            <option value="1929">1929</option>
+                                                                            <option value="1928">1928</option>
+                                                                            <option value="1927">1927</option>
+                                                                    </select>
+                            </div>
+                        </div>
+
+                        <template x-if="error"><div class="error-msg" x-text="error"></div></template>
+
+                        <p class="reg-terms">
+                            بالنقر على زر التسجيل، فإنك توافق على <a href="/eg/content/terms-of-service" target="_blank">شروط الاستخدام</a> و<a href="/eg/content/privacy-policy" target="_blank">سياسة الخصوصية</a>.
+                        </p>
+
+                        <label class="reg-consent">
+                            <input type="checkbox" name="joinNowMarketingConsent" value="1">
+                            <span>أمنح <a href="/eg/content/marketing-consent" target="_blank">موافقتي الصريحة</a> على معالجة بياناتي الشخصية ومشاركتها لكي تُعرض عليّ إعلانات مناسبة.</span>
+                        </label>
+
+                        <div class="turnstile-wrapper">
+    <div class="turnstile-shell">
+        <div data-snlk-turnstile
+             data-sitekey="0x4AAAAAAA7VlxFtkGUcn5LG"
+             data-theme="dark"
+             data-size="flexible"></div>
+        <p class="turnstile-status" data-turnstile-status aria-live="polite" hidden></p>
+    </div>
+</div>
+
+                        <button type="submit" :disabled="busy" class="reg-submit-btn">
+                            سجّل
+                        </button>
+                        </form>
+                                            </div>
+
+                                        <div class="register-social-section">
+                                                <h4>أو</h4>
+                                                                        <a href="/eg/facebook-register" class="reg-social-btn ln-social-fb">
+                            <svg class="ln-social-ico" viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor" aria-hidden="true"><path d="M24 12.073C24 5.405 18.627 0 12 0S0 5.405 0 12.073C0 18.1 4.388 23.094 10.125 24v-8.437H7.078v-3.49h3.047v-2.66c0-3.026 1.792-4.697 4.533-4.697 1.313 0 2.686.236 2.686.236v2.971h-1.513c-1.491 0-1.956.93-1.956 1.886v2.264h3.328l-.532 3.49h-2.796V24C19.612 23.094 24 18.1 24 12.073z"/></svg>
+                            <span>الربط باستخدام Facebook</span>
+                        </a>
+                                                                        <a href="/eg/google-register" class="reg-social-btn ln-social-google">
+                            <svg class="ln-social-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47a5.57 5.57 0 0 1-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/><path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96H1.29v3.09A11.99 11.99 0 0 0 12 24z"/><path fill="#FBBC05" d="M5.27 14.29A7.16 7.16 0 0 1 4.89 12c0-.8.14-1.57.38-2.29V6.62H1.29a11.99 11.99 0 0 0 0 10.76l3.98-3.09z"/><path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.69 1.29 6.62l3.98 3.09C6.22 6.86 8.87 4.75 12 4.75z"/></svg>
+                            <span>الربط باستخدام Google</span>
+                        </a>
+                                                                        <a href="/eg/apple-register" class="reg-social-btn ln-social-apple">
+                            <svg class="ln-social-ico" viewBox="0 0 384 512" width="1em" height="1em" fill="currentColor" aria-hidden="true"><path d="M318.7 268.7c-.2-36.7 16.4-64.4 50-84.8-18.8-26.9-47.2-41.7-84.7-44.6-35.5-2.8-74.3 20.7-88.5 20.7-15 0-49.4-19.7-76.4-19.7C63.3 141.2 4 184.8 4 273.5q0 39.3 14.4 81.2c12.8 36.7 59 126.7 107.2 125.2 25.2-.6 43-17.9 75.8-17.9 31.8 0 48.3 17.9 76.4 17.9 48.6-.7 90.4-82.5 102.6-119.3-65.2-30.7-61.7-90-61.7-91.9zm-56.6-164.2c27.3-32.4 24.8-61.9 24-72.5-24.1 1.4-52 16.4-67.9 34.9-17.5 19.8-27.8 44.3-25.6 71.9 26.1 2 49.9-11.4 69.5-34.3z"/></svg>
+                            <span>المتابعة باستخدام Apple</span>
+                        </a>
+                                            </div>
+                                    </div>
+            </div>
+        </div>
+    </div>
+</template>
+    <link rel="preload" as="style" href="/build/assets/forgot-password-DUwEXjIN.css" /><link rel="stylesheet" href="/build/assets/forgot-password-DUwEXjIN.css" />
+<template x-if="showForgot">
+    <div class="ln-page forgot-password-modal-theme">
+        <div class="login-overlay pop-fade" x-init="snlkPopReg($el)" @click="snlkPopClose($el, () => showForgot = false)" @keydown.escape.window="snlkPopTop($el) && snlkPopClose($el, () => showForgot = false)">
+            <div class="login-modal pop-rise" @click.stop>
+                <button type="button" class="login-modal-close" @click="snlkPopClose($el, () => showForgot = false)">
+                    <i class="font-icon-cross"></i>
+                </button>
+
+                <div class="login-card fp-card" x-data="{ showSms: false, sent: null }">
+                    <template x-if="sent">
+                        <div class="fp-success">
+                            <div class="fp-success-icon"><i class="font-icon-mail"></i></div>
+                            <h3 x-text="sent === 'sms' ? 'تم إرسال الرسالة النصية' : 'تم إرسال البريد الإلكتروني'"></h3>
+                            <p class="fp-lead" x-show="sent === 'sms'">أرسلنا رابط تعيين كلمة المرور إلى رقم هاتفك المسجل. اضغط على الرابط في الرسالة لإنشاء كلمة مرورك الجديدة.</p>
+                            <p class="fp-lead" x-show="sent === 'email'">أرسلنا رابط إعادة تعيين كلمة المرور إلى بريدك الإلكتروني المسجل. تحقق من صندوق الوارد (ومجلد الرسائل غير المرغوب فيها).</p>
+
+                            <button type="button" class="play-btn fp-btn" @click="snlkPopClose($el, () => { showForgot = false; showLogin = true })">
+                                <span>العودة إلى تسجيل الدخول</span>
+                            </button>
+                            <button type="button" class="fp-textlink" @click="sent = null">حاول مرة أخرى</button>
+                        </div>
+                    </template>
+
+                    <template x-if="!sent">
+                        <div>
+                            <div class="login-header fp-header">
+                                <h3>هل نسيت كلمة المرور؟</h3>
+                                <p>لا تقلق، لنقم بإعادة تعيينها</p>
+                            </div>
+
+                            <form class="login-form" x-data="snlkForm('/eg/forgot-password', { onSuccess() { sent = 'email' } })" @submit.prevent="submit">
+                                <p class="fp-hint">أدخل <strong>بريدك الإلكتروني</strong> المسجل وسنرسل لك رابط إعادة التعيين.</p>
+
+                                <div class="input-group">
+                                    <span class="input-icon"><i class="font-icon-mail"></i></span>
+                                    <input type="email" name="forPassEmailOrAvatar" placeholder="البريد الإلكتروني" class="login-input has-icon" required>
+                                </div>
+                                <template x-if="error"><div class="error-msg" x-text="error"></div></template>
+
+                                <div class="turnstile-wrapper">
+    <div class="turnstile-shell">
+        <div data-snlk-turnstile
+             data-sitekey="0x4AAAAAAA7VlxFtkGUcn5LG"
+             data-theme="dark"
+             data-size="flexible"></div>
+        <p class="turnstile-status" data-turnstile-status aria-live="polite" hidden></p>
+    </div>
+</div>
+
+                                <button type="submit" :disabled="busy" class="play-btn">
+                                    <span>إرسال رابط إعادة التعيين</span>
+                                </button>
+                            </form>
+
+                            <div class="fp-alt">
+                                <button type="button" class="fp-alt-toggle" @click="showSms = !showSms" :aria-expanded="showSms">
+                                    <span>أليس لديك بريد إلكتروني؟</span>
+                                    <i class="font-icon-arrow-down" :class="showSms ? 'fp-rot' : ''"></i>
+                                </button>
+
+                                <div x-show="showSms" x-transition x-cloak>
+                                    <form class="login-form fp-sms-form" x-data="snlkForm('/eg/forgot-password-sms', { onSuccess() { sent = 'sms' } })" @submit.prevent="submit">
+                                        <p class="fp-hint">أدخل <strong>رقم هاتفك</strong> المسجل وسنرسل لك رابط تعيين كلمة المرور عبر رسالة نصية.</p>
+
+                                        <div class="input-group">
+                                            <span class="input-icon"><i class="font-icon-mobile"></i></span>
+                                            <input type="tel" name="forPassMsisdn" placeholder="905XXXXXXXXX" class="login-input has-icon" required>
+                                        </div>
+                                        <template x-if="error"><div class="error-msg" x-text="error"></div></template>
+
+                                        <div class="turnstile-wrapper">
+    <div class="turnstile-shell">
+        <div data-snlk-turnstile
+             data-sitekey="0x4AAAAAAA7VlxFtkGUcn5LG"
+             data-theme="dark"
+             data-size="flexible"></div>
+        <p class="turnstile-status" data-turnstile-status aria-live="polite" hidden></p>
+    </div>
+</div>
+
+                                        <button type="submit" :disabled="busy" class="play-btn">
+                                            <span>الإرسال عبر رسالة نصية</span>
+                                        </button>
+                                    </form>
+                                </div>
+                            </div>
+
+                            <div class="fp-foot">
+                                <a href="/eg/landing"
+                                   class="fp-back"
+                                   @click.prevent="snlkPopClose($el, () => { showForgot = false; showLogin = true })">
+                                    <i class="font-icon-arrow-left"></i> العودة إلى تسجيل الدخول
+                                </a>
+                            </div>
+                        </div>
+                    </template>
+                </div>
+            </div>
+        </div>
+    </div>
+</template>
+</div>
+    
+    
+    <div class="mv-overlay pop-fade" x-show="showFsPrompt" x-cloak style="display:none"
+         x-effect="if (showFsPrompt) snlkPopReg($el)"
+         @keydown.escape.window="showFsPrompt && snlkPopTop($el) && answerFs(false, $el)">
+        <div class="mv-modal" @click="answerFs(false, $el)">
+            <div class="mv-card pop-rise" @click.stop>
+                <button type="button" class="mv-close" @click="answerFs(false, $el)" aria-label="إغلاق">
+                    <i class="font-icon-cross"></i>
+                </button>
+
+                <div class="mv-icon"><i class="font-icon-resize-enlarge"></i></div>
+
+                <h3>التبديل إلى ملء الشاشة؟</h3>
+                <p class="mv-lead">ستنتقل ساناليكا إلى وضع ملء الشاشة. يمكنك الخروج في أي وقت عبر الأيقونة في أسفل اليمين.</p>
+
+                <label class="mv-check">
+                    <input type="checkbox" x-model="fsDontAsk">
+                    <span>لا تسأل مرة أخرى</span>
+                </label>
+
+                <button type="button" class="mv-btn" @click="answerFs(true, $el)">التبديل إلى ملء الشاشة</button>
+                <button type="button" class="mv-later" @click="answerFs(false, $el)">ليس الآن</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="mv-overlay pop-fade" x-show="showDesktopMode" x-cloak style="display:none"
+         x-effect="if (showDesktopMode) snlkPopReg($el)"
+         @keydown.escape.window="showDesktopMode && snlkPopTop($el) && snlkPopClose($el, () => showDesktopMode = false)">
+        <div class="mv-modal" @click="snlkPopClose($el, () => showDesktopMode = false)">
+            <div class="mv-card pop-rise" @click.stop>
+                <button type="button" class="mv-close" @click="snlkPopClose($el, () => showDesktopMode = false)" aria-label="إغلاق">
+                    <i class="font-icon-cross"></i>
+                </button>
+
+                <div class="mv-icon"><i class="font-icon-screen"></i></div>
+
+                <h3>وضع موقع سطح المكتب مفعّل</h3>
+                <p class="mv-lead">متصفحك يطلب نسخة سطح المكتب من الموقع. قد لا تُعرض اللعبة بشكل صحيح في هذا الوضع.</p>
+                <p class="mv-sub">أوقف خيار &quot;موقع سطح المكتب&quot; من قائمة المتصفح ثم أعد تحميل الصفحة.</p>
+
+                <button type="button" class="mv-btn" @click="snlkPopClose($el, () => showDesktopMode = false)">فهمت</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="mv-overlay pop-fade" x-show="showWasmGc" x-cloak style="display:none"
+         x-effect="if (showWasmGc) snlkPopReg($el)"
+         @keydown.escape.window="showWasmGc && snlkPopTop($el) && snlkPopClose($el, () => showWasmGc = false)">
+        <div class="mv-modal" @click="snlkPopClose($el, () => showWasmGc = false)">
+            <div class="mv-card pop-rise" @click.stop>
+                <button type="button" class="mv-close" @click="snlkPopClose($el, () => showWasmGc = false)" aria-label="إغلاق">
+                    <i class="font-icon-cross"></i>
+                </button>
+
+                <div class="mv-icon"><i class="font-icon-screen"></i></div>
+
+                <h3>متصفحك غير مدعوم</h3>
+                <p class="mv-lead">متصفحك لا يدعم WebAssembly GC الذي تحتاجه اللعبة للعمل.</p>
+                <p class="mv-sub">حدّث متصفحك، أو العب بأحدث إصدار من Chrome أو Edge أو Firefox أو Safari. إذا لم تتمكن من تحديث متصفحك، فحمّل Sanalika.</p>
+
+                <a href="/eg/download" class="mv-btn">حمّل Sanalika</a>
+                <button type="button" class="mv-later" @click="snlkPopClose($el, () => showWasmGc = false)">فهمت</button>
+            </div>
+        </div>
+    </div>
+</div>
+    
+    <script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6c0861b99da48ee',t:'MTc5NzYyMTYxNQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6c0861b99da48ee',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+</html>

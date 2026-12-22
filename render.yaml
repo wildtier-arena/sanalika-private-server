@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: sanalika-own-server
+    env: node
+    plan: free
+    buildCommand: ""
+    startCommand: node web.js
+    healthCheckPath: /api/health
