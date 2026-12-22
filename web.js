@@ -10,6 +10,11 @@
     const d = JSON.parse(require('fs').readFileSync(p, 'utf8'));
     for (const [k, v] of Object.entries(d)) if (process.env[k] === undefined) process.env[k] = String(v);
   } catch (err) { /* a missing or broken defaults file is not fatal */ }
+  // Hosts tell the app its own public name; the platform already knows it.
+  if (!process.env.SANALIKA_PUBLIC_HOST) {
+    const host = process.env.RENDER_EXTERNAL_HOSTNAME || process.env.RAILWAY_PUBLIC_DOMAIN || '';
+    if (host) process.env.SANALIKA_PUBLIC_HOST = host;
+  }
 })();
 
 const http = require('http');
