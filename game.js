@@ -561,6 +561,10 @@ function stampBurstTree(n, loginName, ts) {
   if (n.t === 0x12) n.v.forEach(([, c]) => stampBurstTree(c, loginName, ts));
   else if (n.t === 0x11) n.v.forEach((c) => stampBurstTree(c, loginName, ts));
   if ((n.t === 0x08 || n.t === 0x13) && n.v === BURST_LOGIN_PLACEHOLDER) n.v = loginName;
+  // The captured stream names the guest of THAT session (12580). Re-stamp every
+  // occurrence with our own user id, otherwise the client applies the user
+  // variables to a player it does not control and never treats itself as spawned.
+  if ((n.t === 0x03 || n.t === 0x04 || n.t === 0x05) && n.v === 12580) n.v = LOGIN_USER_ID;
   if ((n.t === 0x04 || n.t === 0x05) && n.v === BURST_TS_PLACEHOLDER) n.v = ts;
 }
 
@@ -1232,6 +1236,22 @@ function sendRealEnterReply(socket, action) {
     sendRawDeflated(socket, 1, action, body, 'enter reply (real payload FLAT under p, deflated)');
     return true;
   }
+  if ((process.env.SANALIKA_ENTER_REPLY || '') === 'garbage' || (process.env.SANALIKA_ENTER_REPLY || '') === 'garbageascii') {
+    // Control test: the same frame shape as realplain, but d is deliberate garbage.
+    // If the client still shows zero wasm errors, the reply never reaches its parser.
+    const c = ENTER_COUNTER++;
+    const d = (process.env.SANALIKA_ENTER_REPLY === 'garbageascii')
+      ? Buffer.from('THIS-IS-NOT-A-VALID-PAYLOAD-'.repeat(12), 'utf8')
+      : crypto.randomBytes(300);
+    const body = { p: { c, d, n: Buffer.alloc(12) }, c: 'cmd' };
+    log('   GARBAGE enter reply: p.c', c, '| d', d.length, 'bytes', d.subarray(0, 12).toString('hex'));
+    if (process.env.SANALIKA_ENTER_REPLY_DEFLATE === '1') {
+      sendDeflatedWhole(socket, 1, action, body, 'enter reply (GARBAGE d, deflated)');
+    } else {
+      sendObject(socket, 1, action, body, 'enter reply (GARBAGE d)');
+    }
+    return true;
+  }
   if ((process.env.SANALIKA_ENTER_REPLY || '') === 'realplain') {
     // The client sends its own requests unsealed when it holds no session key,
     // so its frame layer passes plaintext through in both directions. Send the
@@ -1731,10 +1751,41 @@ function dispatch(socket, state, frame, body) {
         let outCfg = cfg;
         if (VARIANT === 'norsn') { outCfg = Object.assign({}, cfg); delete outCfg.rsn; }
         else if (VARIANT === 'rsnd') { outCfg = Object.assign({}, cfg, { rsn: new Text('d') }); }
+        else if (VARIANT === 'rsnQ') { outCfg = Object.assign({}, cfg, { rsn: new Text('Q') }); }
+        else if (VARIANT === 'rsnE') { outCfg = Object.assign({}, cfg, { rsn: new Text('E') }); }
         else if (VARIANT === 'empty') { outCfg = {}; }
+        else if (VARIANT === 'newnames') {
+          outCfg = Object.assign({}, cfg, {
+            NLp: 'data/ifile.2171', Y6p: 'data/vf.489', YBE: 'locale/ar_AR.766',
+            S0o: 'ar', GkD: process.env.SANALIKA_PUBLIC_HOST || '', OV: [process.env.SANALIKA_PUBLIC_HOST || ''],
+            rid: new Int(1360),
+          });
+          delete outCfg.QgX; delete outCfg.Lb; delete outCfg.Guy; delete outCfg.MPI; delete outCfg.BtL;
+        }
         else if (VARIANT === 'ridonly') { outCfg = { rsn: new Text('Ea'), rid: new Int(0) }; }
         log('   eanew variant:', VARIANT);
-        sealAndSend(socket, 1, frame.action, outCfg, 'enter reply (Ea, this build, ' + VARIANT + ')');
+        if (VARIANT === 'sweep') {
+          const names = ['Ea','E','Q','d','N','Nv','SE0','I','Ib','I8','HnN','KCk','Y','CBz','ODO','HzW','Ean'];
+          names.forEach((nm, i) => {
+            setTimeout(() => {
+              if (socket.destroyed) return;
+              const c = Object.assign({}, outCfg, { rsn: new Text(nm) });
+              log('   sweep: sending settings with rsn', nm);
+              sealAndSend(socket, 1, frame.action, c, 'sweep rsn ' + nm);
+            }, 300 * i);
+          });
+        } else if (VARIANT === 'rawenv') {
+          const plain = new Writer().root(outCfg);
+          const counter = MSG_COUNTER++;
+          const nonce = crypto.randomBytes(12);
+          const d = chacha20(S2C_KEY, nonce, counter, plain);
+          log('   enter reply RAW envelope: plaintext', plain.length, 'bytes, counter', counter);
+          sendObject(socket, 1, frame.action, { c: counter, d, u: -1, n: nonce }, 'enter reply (RAW envelope)');
+        } else if (VARIANT === 'flat') {
+          sendObject(socket, 1, frame.action, { p: outCfg, c: 'cmd' }, 'enter reply (Ea, FLAT unsealed)');
+        } else {
+          sealAndSend(socket, 1, frame.action, outCfg, 'enter reply (Ea, this build, ' + VARIANT + ')');
+        }
         if (process.env.EANEW_BURST === 'new') {
           setTimeout(() => {
             if (socket.destroyed) return;
@@ -1772,8 +1823,42 @@ function dispatch(socket, state, frame, body) {
         } else {
           log('   verbatim enter reply file missing:', f);
         }
-      } else if (ENTER_REPLY_MODE === 'real' || ENTER_REPLY_MODE === 'realplain' || ENTER_REPLY_MODE === 'realflat') {
+      } else if (ENTER_REPLY_MODE === 'real' || ENTER_REPLY_MODE === 'realplain' || ENTER_REPLY_MODE === 'realflat' || ENTER_REPLY_MODE === 'garbage' || ENTER_REPLY_MODE === 'garbageascii') {
         sendRealEnterReply(socket, frame.action);
+        if (process.env.SANALIKA_REAL_ROOMLIST === '1') {
+          // Muse's sequence: settings -> room list (controller 0 action 12) -> join.
+          // The client may only fetch its data files once it has a room list to show.
+          setTimeout(() => {
+            if (socket.destroyed) return;
+            log('   real enter reply: pushing the ROOM LIST after the settings');
+            try {
+              const payload = roomListReply();
+              if (!sendEncrypted(socket, 0, ACTION.ROOM_LIST, payload, 'room list after settings')) {
+                sendObject(socket, 0, ACTION.ROOM_LIST, payload, 'room list after settings (plain)');
+              }
+            } catch (err) { log('   room list push failed:', err.message); }
+          }, Number(process.env.SANALIKA_REAL_ROOMLIST_DELAY || 600));
+        }
+        if (process.env.SANALIKA_REAL_BURST === '1') {
+          // After the settings reply the real server's client fetches its data files and then
+          // re-sends the enter request; ours does not, so push the captured room/world frames
+          // ourselves and see whether that is what the loading caption is waiting for.
+          const delay = Number(process.env.SANALIKA_REAL_BURST_DELAY || 1500);
+          setTimeout(() => {
+            if (socket.destroyed) return;
+            log('   real enter reply: pushing the NEW-BUILD room burst after', delay, 'ms');
+            sendNewGuestBurst(socket, state);
+            if (process.env.SANALIKA_REAL_ROOM_PUSH === '1') {
+              setTimeout(() => {
+                if (socket.destroyed) return;
+                log('   real enter reply: pushing the room/join record too');
+                try {
+                  sendRoomReply(socket, 1, 'd', 1360, state, 0);
+                } catch (err) { log('   room push failed:', err.message); }
+              }, Number(process.env.SANALIKA_REAL_ROOM_DELAY || 1200));
+            }
+          }, delay);
+        }
       } else if (ENTER_REPLY_MODE === 'room') {
         const req = requestName(body, state);
         LAST_REQ_C = (body && body.p && typeof body.p.c === 'number') ? body.p.c : 0;
