@@ -101,8 +101,12 @@ const server = http.createServer((req, res) => {
   }
   if (p === '/reqs') {
     const n = parseInt((u.split('n=')[1] || '100').split('&')[0], 10) || 100;
+    // ?bad=1 returns only the requests that failed, so a missing file cannot hide behind
+    // hundreds of clientlog posts.
+    const onlyBad = /[?&]bad=1/.test(u);
+    const src = onlyBad ? REQS.filter((r) => r.s >= 400) : REQS;
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return res.end(JSON.stringify({ count: REQS.length, all: REQS.slice(-n) }));
+    return res.end(JSON.stringify({ count: src.length, all: src.slice(-n) }));
   }
   if (p === '/clientlog') {
     let b = ''; req.on('data', c => b += c);
