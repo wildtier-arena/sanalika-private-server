@@ -1243,6 +1243,19 @@ function sendRealEnterReply(socket, action, connState) {
   let payload = MIN_ENTER_REPLY || REAL_ENTER_REPLY;
   // Field bisect: SANALIKA_REAL_FIELDS="a,b,c" rebuilds the payload with only those keys, so one
   // run tells us whether a field is required (the wasm cast/pointer error is the oracle).
+  // Canary: put unique, unmistakable values in the three data-file fields. If the client keeps
+  // the settings at all, one of these must show up — in /reqs as a request, or in the heap scan.
+  if (process.env.SANALIKA_CANARY && REAL_ENTER_REPLY) {
+    try {
+      const o = new Reader(REAL_ENTER_REPLY).root();
+      const tag = String(process.env.SANALIKA_CANARY);
+      if (typeof o.NLp === 'string') o.NLp = 'data/canary-' + tag + '-ifile.2171';
+      if (typeof o.Y6p === 'string') o.Y6p = 'data/canary-' + tag + '-vf.489';
+      if (typeof o.YBE === 'string') o.YBE = 'locale/canary-' + tag + '-ar_AR.766';
+      payload = new Writer().root(o);
+      log('   CANARY: data paths rewritten to canary-' + tag, '->', payload.length, 'bytes');
+    } catch (err) { log('   canary failed:', err.message); }
+  }
   if (process.env.SANALIKA_REAL_FIELDS && REAL_ENTER_REPLY) {
     try {
       const keep = process.env.SANALIKA_REAL_FIELDS.split(',').map((x) => x.trim()).filter(Boolean);
